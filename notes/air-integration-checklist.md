@@ -63,7 +63,7 @@ Env vars: `MPG_CACHE` (default `~/.cache/mpg`), `MPG_DETECTOR` (a `starter/detec
 | 2 | Shadow workspace + seal off the real repo | ~1.5–2 h | ✅ done (Air check pending) |
 | 3 | Restore on the way back (streaming-safe) | ~1–1.5 h | ✅ done (Air check pending) |
 | 4 | Warn before a secret in the prompt reaches Copilot | ~1–1.5 h | Feature |
-| 5 | Sync edits back to the real repo | ~1–1.5 h | Must |
+| 5 | Sync edits back to the real repo | ~1–1.5 h | ✅ done (Air check pending) |
 | 6 | Mellum within rate limits | ~1 h | Robustness |
 | 7 | Session lifecycle and edge cases | if time | Robustness |
 | 8 | Demo prep | ~1 h | Must — don't skip |
@@ -144,10 +144,40 @@ One turn ("change the createError error text") produced: `initialize`, `session/
 `jetbrains_air_ide` tools are available to it. ✅ All three verified live with Copilot CLI 1.0.117; no real
 secret appeared anywhere in the traffic log.
 
+### ⚠️ Open security hole: relative paths (found 2026-11-28, fix proposed)
+
+Copilot's own path check, which the gateway relies on, **misses relative paths**: `cat ../../maps/*.json` ran with
+no permission request, in default mode as well as with `--allow-all-tools`, and returned mapping contents (the
+real values) to the agent. The mapping files sit two levels above the shadow dir. Absolute paths (`/etc/hostname`,
+`~`, `/home/dirt/...`) are still flagged, in both modes.
+
+Proposed fix, tested with a throwaway wrapper: run the downstream agent under **bubblewrap** (`bwrap`, installed)
+with a filesystem view of only:
+- system dirs (`/usr`, `/etc`, read-only)
+- Copilot's binary (read-only)
+- `~/.copilot`, `~/.cache/copilot`, `~/.config/github-copilot`
+- `~/.cache/mpg/shadow`
+
+`$HOME` is otherwise an empty tmpfs; the network stays on (Copilot needs it). Results:
+- `../../maps` doesn't exist inside the sandbox; parent dirs only show shadow copies.
+- An edit still syncs with the real secret kept.
+- No real secret reached the agent, even with `--allow-all-tools`.
+
+Login: Copilot keeps its token in the desktop keyring (D-Bus), which must not be exposed in the sandbox (it would
+expose the whole keyring). Instead pass `COPILOT_GITHUB_TOKEN` plus `--secret-env-vars COPILOT_GITHUB_TOKEN`
+(Copilot removes it from its shells; verified: the token never appeared on the agent side or in the logs).
+Tested with `gh auth token`; for real use, prefer a fine-grained token with only the "Copilot Requests" permission,
+set in the local `~/.jetbrains/acp.json` `env`.
+
+- [ ] Add the sandbox to the gateway (Linux; macOS would need another mechanism).
+- [ ] With the sandbox in place, decide whether to allow `--allow-all-tools` (no click per edit/command). Caveat:
+      deletions sync, so an unchecked `rm -rf src/` in the shadow deletes `src/` in the real repo at turn end.
+
 ### Findings from step 2
 
-- **Copilot checks paths inside shell commands too**: `cat /etc/hostname` triggers the same "Access paths outside
-  trusted directories" request as its file viewer, so the gateway's reject covers both.
+- **Copilot checks absolute paths inside shell commands too**: `cat /etc/hostname` triggers the same "Access
+  paths outside trusted directories" request as its file viewer, so the gateway's reject covers both. It does
+  **not** check relative paths (see the hole above).
 - **A rejected tool call ends Copilot's turn** ("Operation cancelled by user", `stopReason: end_turn`), even if the
   prompt had more steps. Keep demo prompts to one thing per turn.
 - **Copilot runs `env` on its own** when asked about ".env" files; the process environment is a leak channel
@@ -156,8 +186,8 @@ secret appeared anywhere in the traffic log.
   task in the demo; the tool output shows exactly what the agent saw.
 - **Copilot's built-in GitHub MCP server stays** (remote GitHub API, not the local disk). `--disable-builtin-mcps`
   on the downstream command would remove it too.
-- **Until step 5 exists**, edits stay in the shadow copy: they do not reach the real repo yet. (Air's diff view
-  already shows real values and paths since step 3, which makes it look as if the edit landed. It didn't.)
+- Edits reach the real repo only at the end of a turn (step 5). Mid-turn, Air's diff view already shows real
+  values and paths, but the real file is still unchanged.
 
 ## 3. Restore on the way back · ✅
 
@@ -173,7 +203,7 @@ secret appeared anywhere in the traffic log.
 - [x] Shadow paths → real paths as a plain substring of the path **without** the leading `/` (also covers git
       diffs `a/home/...`), restored to the path as Air spelled it (symlinks included). Covers finding 5,
       `sessions[].cwd` in `session/list` results, and permission requests shown to Air.
-- [x] Offline tests: `python3 -m unittest discover -s gateway -p 'test_acp_*.py' -v` (12 tests, steps 2–3).
+- [x] Offline tests: `python3 -m unittest discover -s gateway -p 'test_acp_*.py' -v` (12 tests for steps 2–3).
 - [ ] Check in Air, 📸 screenshot for the demo.
 
 **Done when:** Air's chat, tool cards and diffs show real values and real paths while the agent log shows only
@@ -224,15 +254,38 @@ exactly what a user would paste back.
 unchanged, "Replace with placeholders" delivers `<SECRET_N>` while Air's chat shows the real value in the reply,
 and "Don't send" ends the turn without Copilot seeing anything.
 
-## 5. Sync edits back to the real repo · ~1–1.5 h
+## 5. Sync edits back to the real repo · ✅
 
-- [ ] At turn end (`session/prompt` result with `stopReason`): hash-diff the shadow dir against the snapshot,
-      restore changed and new files, write them to the real paths, mirror deletions. This is the only route:
-      Copilot edits on disk with `apply_patch` and never calls `fs/write_text_file` (finding 1).
-- [ ] Safety check: unknown or missing placeholders → warn, don't write broken content.
+- [x] Snapshot at build time: per file, the hash of the sanitized shadow file and of the real file
+      (`Workspace.snapshot`).
+- [x] At turn end (the `session/prompt` result, any `stopReason`): hash-diff the shadow copy against the
+      snapshot, restore changed and new files (placeholders and shadow paths), write them atomically to the
+      real paths (keeping the real file's mode), mirror deletions and remove directories they emptied. This is
+      the only route: Copilot edits on disk with `apply_patch` and never calls `fs/write_text_file` (finding 1).
+- [x] Air gets a line before the turn ends: "Co-Co Mellum: synced to your repo: `config/app.yaml` (edited), …".
+- [x] Safety: a file is **skipped with a ⚠️ line in Air** instead of written when
+      - the real file changed during the turn (conflict)
+      - a new shadow file would overwrite a real file that was never in the copy (e.g. one skipped for size)
+      - it contains an unknown placeholder or a damaged one (`<SECRET_` without number or `>`)
+      Skipped dirs (`.git`, `node_modules`, …) and symlinks are never synced.
+- [x] 8 offline tests in `gateway/test_acp_gateway.py` (20 in total).
+- [ ] Check in Air.
 
 **Done when:** the agent edits a config file containing a secret, and the real file has the edit plus the
-original secret.
+original secret. ✅ Verified live with Copilot CLI 1.0.117 via `acp_smoke.py`: "rename `user` to `username`, add
+`port: 5432`" in `config/app.yaml`. The real file got both changes and kept the real password, the shadow file
+has `<SECRET_1>`, and the agent side of the log had 0 real secrets.
+
+### Findings from step 5
+
+- **Copilot asks permission for every file edit** ("Update file", path inside the shadow, so the gateway passes it
+  on with the real path). With `allow_all` blocked, the user clicks once per edit in Air; Air's "allow always"
+  option, if offered, avoids that.
+- **A skipped file stays different** between shadow and real repo; it is reported again at the end of every turn
+  until the shadow is rebuilt (new gateway process). Re-syncing the shadow from the real repo mid-session is
+  step 6 ("re-sanitize only files whose hash changed").
+- **Edits made after the last turn ended** (none expected; Copilot only works during a turn) would wait for the
+  next turn's sync. `session/close` sync is in step 7.
 
 ## 6. Mellum within rate limits · ~1 h
 

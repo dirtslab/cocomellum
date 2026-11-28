@@ -1,7 +1,8 @@
-"""Sanitized shadow copy of a workspace (step 2 of notes/air-integration-checklist.md).
+"""Sanitized shadow copy of a workspace (steps 2 and 5 of notes/air-integration-checklist.md).
 
     real repo  ──copy + sanitize──▶  ~/.cache/mpg/shadow/<name>-<hash>/   (agent works here)
                                      ~/.cache/mpg/maps/<name>-<hash>.json (placeholder → value, never shown to the agent)
+    real repo  ◀──restore + sync───  shadow copy, at the end of every turn (only what the agent changed)
 
 Same contract as starter/gateway.py sanitize: inline replacement, never across a newline, one value one
 placeholder. The mapping is kept across rebuilds so placeholder numbers stay stable for resumed sessions.
@@ -38,6 +39,18 @@ def _private_dir(p: Path) -> Path:
     return p
 
 
+def _h(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _atomic_write(path: Path, data: bytes, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.mpg-tmp")
+    tmp.write_bytes(data)
+    os.chmod(tmp, mode & 0o7777)
+    os.replace(tmp, path)
+
+
 def _merge(spans):
     out = []
     for s, e in sorted(spans):
@@ -58,6 +71,8 @@ class Workspace:
         self.built = False
         self.stats: dict = {}
         self._mapping: dict[str, str] | None = None
+        # rel path → (hash of the shadow file as we last wrote/synced it, hash of the real file at that time)
+        self.snapshot: dict[str, tuple[str, str]] = {}
         # Shadow → real path, without the leading "/": also covers git diffs ("a/home/...") and, because
         # "/" + shadow_rel → "/" + real_rel, the absolute form. Restored to the path as Air spelled it
         # (possibly through a symlink), so Air resolves it inside its project.
@@ -117,8 +132,10 @@ class Workspace:
                      default=0) + 1
 
         paths = dict(self._files())
-        files = {rel: p.read_bytes().decode("utf-8", errors="surrogateescape") for rel, p in paths.items()}
+        raw = {rel: p.read_bytes() for rel, p in paths.items()}
+        files = {rel: b.decode("utf-8", errors="surrogateescape") for rel, b in raw.items()}
         spans = detectors.REGISTRY[DETECTOR](self.real, files)
+        snapshot = {}
 
         tmp = _private_dir(self.shadow.parent) / (self.shadow.name + ".tmp")
         shutil.rmtree(tmp, ignore_errors=True)
@@ -140,8 +157,10 @@ class Workspace:
             pieces.append(text[last:])
             out = tmp / rel
             out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes("".join(pieces).encode("utf-8", errors="surrogateescape"))
+            data = "".join(pieces).encode("utf-8", errors="surrogateescape")
+            out.write_bytes(data)
             shutil.copymode(paths[rel], out)
+            snapshot[rel] = (_h(data), _h(raw[rel]))
 
         _private_dir(self.map_path.parent)
         fd = os.open(self.map_path.with_suffix(".tmp"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -152,7 +171,81 @@ class Workspace:
         shutil.rmtree(self.shadow, ignore_errors=True)
         os.replace(tmp, self.shadow)
         self._mapping = mapping
+        self.snapshot = snapshot
         self.built = True
         self.stats.update(files=len(files), masked_files=masked_files, occurrences=occurrences,
                           values=len(mapping), detector=DETECTOR, seconds=round(time.monotonic() - t0, 2))
         return self.stats
+
+    def sync(self) -> dict:
+        """Write what the agent changed in the shadow copy back to the real repo, restored. Blocking.
+
+        A file is skipped (and reported) rather than written when that could lose data or write a broken
+        file: the real file changed since the snapshot, a new shadow file would overwrite a real file that
+        was never in the copy, or the content has a placeholder we can't restore.
+        """
+        report = {"edited": [], "created": [], "deleted": [], "skipped": []}
+        seen = set()
+        for root, dirs, names in os.walk(self.shadow, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not os.path.islink(os.path.join(root, d))]
+            for n in names:
+                sp = Path(root, n)
+                rel = str(sp.relative_to(self.shadow))
+                seen.add(rel)
+                if n.endswith(".mpg-tmp"):
+                    continue
+                if sp.is_symlink() or not sp.is_file():
+                    report["skipped"].append((rel, "not a regular file"))
+                    continue
+                data = sp.read_bytes()
+                h = _h(data)
+                old = self.snapshot.get(rel)
+                if old and old[0] == h:
+                    continue  # unchanged
+                rp = self.real / rel
+                if rp.is_symlink() or (rp.exists() and not rp.is_file()):
+                    report["skipped"].append((rel, "the real path is not a regular file"))
+                    continue
+                current = rp.read_bytes() if rp.is_file() else None
+                if old is None and current is not None:
+                    report["skipped"].append((rel, "exists in the real repo but was not in the shadow copy"))
+                    continue
+                if old is not None and (current is None or _h(current) != old[1]):
+                    report["skipped"].append((rel, "changed in the real repo during the turn"))
+                    continue
+                text = data.decode("utf-8", errors="surrogateescape")
+                found = PLACEHOLDER.findall(text)
+                unknown = sorted({f"<SECRET_{n}>" for n in found} - set(self.mapping))
+                if unknown:
+                    report["skipped"].append((rel, f"unknown placeholder {', '.join(unknown[:3])}"))
+                    continue
+                if text.count("<SECRET_") != len(found):
+                    report["skipped"].append((rel, "a damaged placeholder (<SECRET_ without number or >)"))
+                    continue
+                restored = self.restore(text).encode("utf-8", errors="surrogateescape")
+                if restored != current:
+                    mode = rp.stat().st_mode if current is not None else sp.stat().st_mode
+                    _atomic_write(rp, restored, mode)
+                    report["created" if old is None else "edited"].append(rel)
+                self.snapshot[rel] = (h, _h(restored))
+
+        for rel in sorted(set(self.snapshot) - seen):
+            rp = self.real / rel
+            if not rp.is_file() or rp.is_symlink():
+                del self.snapshot[rel]  # already gone from the real repo too
+                continue
+            if _h(rp.read_bytes()) != self.snapshot[rel][1]:
+                report["skipped"].append((rel, "deleted by the agent but changed in the real repo"))
+                continue
+            rp.unlink()
+            del self.snapshot[rel]
+            report["deleted"].append(rel)
+            # drop directories the deletion emptied, unless they still exist in the shadow copy
+            d = rp.parent
+            while d != self.real and not (self.shadow / d.relative_to(self.real)).exists():
+                try:
+                    d.rmdir()
+                except OSError:
+                    break
+                d = d.parent
+        return report

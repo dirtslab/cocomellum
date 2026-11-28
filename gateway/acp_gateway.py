@@ -14,6 +14,9 @@ Step 3, AGENT → AIR (restore):
   * streamed text (agent_message_chunk, agent_thought_chunk) arrives in 1–15 character pieces, so a
     placeholder or path can be split; a trailing piece that could still become one is held back and sent
     with the next chunk, or before the next other message of that session
+
+Step 5, end of turn (the session/prompt result):
+  * sync the agent's edits from the shadow copy to the real repo (Workspace.sync), report them in Air
 """
 
 from __future__ import annotations
@@ -96,7 +99,7 @@ class Gateway:
         self.workspaces: dict[str, Workspace] = {}   # realpath → workspace
         self.sessions: dict[str, Workspace] = {}     # sessionId → workspace
         self.pending_new: dict = {}                  # session/new request id → workspace
-        self.req_session: dict = {}                  # Air request id → sessionId, to place the agent's answer
+        self.req_session: dict = {}                  # Air request id → (sessionId, method), to place the answer
         self.held: dict[str, tuple[str, str]] = {}   # sessionId → (chunk kind, held-back text)
         self.extra_roots: set[str] = set()           # Air's _meta.additionalRoots (JetBrains skill dirs)
         self._path_re = None
@@ -153,6 +156,26 @@ class Gateway:
         roots = [str(w.shadow) for w in self.workspaces.values()] + list(self.extra_roots)
         return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
 
+    async def _sync(self, ws: Workspace, sid: str) -> list[Out]:
+        async with self._lock:
+            try:
+                rep = await asyncio.to_thread(ws.sync)
+            except Exception as e:
+                log_err(f"sync of {ws.real} failed: {e!r}")
+                self.note(f"sync of {ws.real} failed: {e!r}")
+                return [Out(AIR, notice(sid, f"could not sync the agent's edits to your repo: {e}"), True)]
+        if not any(rep.values()):
+            return []
+        self.note(f"sync {ws.real}: {rep}")
+        parts = [f"`{rel}` ({what})" for what, key in (("edited", "edited"), ("new", "created"),
+                                                        ("deleted", "deleted")) for rel in rep[key]]
+        lines = []
+        if parts:
+            lines.append("synced to your repo: " + ", ".join(parts) + ".")
+        for rel, why in rep["skipped"]:
+            lines.append(f"⚠️ not synced: `{rel}`: {why}. The change is only in the shadow copy.")
+        return [Out(AIR, notice(sid, "\n> ".join(lines)), True)]
+
     def _flush(self, sid) -> list[Out]:
         if sid not in self.held:
             return []
@@ -200,7 +223,7 @@ class Gateway:
                                                   "that keep the agent inside the sanitized workspace."), True)]
 
         if method and "id" in msg and isinstance(params.get("sessionId"), str):
-            self.req_session[msg["id"]] = params["sessionId"]
+            self.req_session[msg["id"]] = (params["sessionId"], method)
 
         walk_strings(msg, self.to_shadow)
         return [Out(AGENT, msg)]
@@ -210,10 +233,11 @@ class Gateway:
     async def from_agent(self, msg: dict) -> list[Out]:
         method, params = msg.get("method"), msg.get("params") or {}
 
+        req_method = None
         if method:
             sid = params.get("sessionId")
         else:  # a response: to an Air request (find its session) or to a session/new
-            sid = self.req_session.pop(msg.get("id"), None)
+            sid, req_method = self.req_session.pop(msg.get("id"), (None, None))
             new_ws = self.pending_new.pop(msg.get("id"), None)
             if new_ws and isinstance(msg.get("result"), dict) and msg["result"].get("sessionId"):
                 sid = msg["result"]["sessionId"]
@@ -242,6 +266,9 @@ class Gateway:
                                             if c.get("name") not in BLOCKED_COMMANDS]
 
         out = self._flush(sid) if isinstance(sid, str) else []  # keep order: held text goes first
+
+        if req_method == "session/prompt" and ws:  # turn over (any stopReason, also cancelled or error)
+            out += await self._sync(ws, sid)
 
         if method == "session/request_permission":
             tc = params.get("toolCall") or {}

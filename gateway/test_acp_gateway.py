@@ -168,5 +168,91 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(texts(self.feed(ph)), self.ws.mapping[ph])
 
 
+class SyncTest(unittest.TestCase):
+    """Step 5: the agent's edits in the shadow copy reach the real repo, restored."""
+
+    counter = 0
+
+    def setUp(self):
+        SyncTest.counter += 1
+        self.repo = make_repo(f"sync{SyncTest.counter}", PASSWORD)
+        (self.repo / "old.txt").write_text("remove me\n")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs/only.md").write_text("bye\n")
+        self.gw = Gateway()
+        run(self.gw.from_air({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+                              "params": {"cwd": str(self.repo), "mcpServers": []}}))
+        run(self.gw.from_agent({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "s"}}))
+        self.ws = self.gw.sessions["s"]
+        self.sh = self.ws.shadow
+
+    def turn(self, req_id=5):
+        run(self.gw.from_air({"jsonrpc": "2.0", "id": req_id, "method": "session/prompt",
+                              "params": {"sessionId": "s", "prompt": [{"type": "text", "text": "edit"}]}}))
+        return run(self.gw.from_agent({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}}))
+
+    def test_edit_keeps_real_secret(self):
+        yaml = self.sh / "config/app.yaml"
+        yaml.write_text(yaml.read_text() + "  port: 5432\n")
+        outs = self.turn()
+        self.assertEqual((self.repo / "config/app.yaml").read_text(),
+                         f'db:\n  password: "{PASSWORD}"\n  port: 5432\n')
+        self.assertIn("config/app.yaml", texts(outs))      # notice in Air, before the result
+        self.assertEqual(outs[-1].msg["result"]["stopReason"], "end_turn")
+
+    def test_new_file_with_placeholder_and_shadow_path_restored(self):
+        ph = next(k for k, v in self.ws.mapping.items() if v == PASSWORD)
+        (self.sh / "src").mkdir()
+        (self.sh / "src/db.py").write_text(f'PW = "{ph}"\nROOT = "{self.sh}"\n')
+        self.turn()
+        self.assertEqual((self.repo / "src/db.py").read_text(), f'PW = "{PASSWORD}"\nROOT = "{self.repo}"\n')
+
+    def test_deletions_mirrored_and_empty_dirs_removed(self):
+        (self.sh / "old.txt").unlink()
+        (self.sh / "docs/only.md").unlink()
+        (self.sh / "docs").rmdir()
+        self.turn()
+        self.assertFalse((self.repo / "old.txt").exists())
+        self.assertFalse((self.repo / "docs").exists())
+
+    def test_nothing_changed_nothing_written(self):
+        outs = self.turn()
+        self.assertEqual(texts(outs), "")
+        self.assertEqual(len(outs), 1)
+
+    def test_conflict_with_real_edit_is_skipped(self):
+        (self.repo / "old.txt").write_text("user edited this meanwhile\n")
+        (self.sh / "old.txt").write_text("agent edit\n")
+        outs = self.turn()
+        self.assertEqual((self.repo / "old.txt").read_text(), "user edited this meanwhile\n")
+        self.assertIn("not synced", texts(outs))
+
+    def test_unknown_or_damaged_placeholder_is_skipped(self):
+        (self.sh / "old.txt").write_text("x = <SECRET_999>\n")
+        (self.sh / "main.txt").write_text("y = <SECRET_\n")
+        outs = self.turn()
+        self.assertEqual((self.repo / "old.txt").read_text(), "remove me\n")
+        self.assertFalse((self.repo / "main.txt").exists())
+        self.assertIn("unknown placeholder <SECRET_999>", texts(outs))
+        self.assertIn("damaged placeholder", texts(outs))
+
+    def test_never_overwrites_files_outside_the_copy_or_syncs_skipped_dirs(self):
+        (self.repo / "big.bin").write_bytes(b"\0" * 10)
+        self.ws.snapshot.pop("big.bin", None)  # as if skipped (e.g. > 5 MB): not in the shadow copy
+        (self.sh / "big.bin").write_text("agent made this\n")
+        (self.sh / ".git").mkdir()
+        (self.sh / ".git/HEAD").write_text("ref: refs/heads/main\n")
+        self.turn()
+        self.assertEqual((self.repo / "big.bin").read_bytes(), b"\0" * 10)
+        self.assertFalse((self.repo / ".git").exists())
+
+    def test_second_turn_only_syncs_new_changes(self):
+        (self.sh / "old.txt").write_text("v2\n")
+        self.turn(5)
+        (self.repo / "old.txt").write_text("v2\n")  # unchanged by the user; content equal anyway
+        outs = self.turn(6)
+        self.assertEqual(texts(outs), "")
+
+
 if __name__ == "__main__":
     unittest.main()
