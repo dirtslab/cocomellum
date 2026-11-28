@@ -139,8 +139,9 @@ class Stats:
     def __init__(self):
         self._lock = threading.Lock()
         self._n = {"model_calls": 0, "other_requests": 0, "masked": 0, "telemetry_blocked": 0,
-                   "failed_closed": 0, "upstream_errors": 0, "ws_connections": 0}
+                   "failed_closed": 0, "upstream_errors": 0, "ws_connections": 0, "kept_masked": 0}
         self._placeholders: set[str] = set()
+        self._kept: set[str] = set()  # "<SECRET_N> (tool)": left literal in a shell/web tool call
 
     def record_request(self, host: str, method: str, path: str, model_call: bool, placeholders: list[str],
                        masked: int) -> None:
@@ -165,9 +166,15 @@ class Stats:
     def record_ws(self) -> None:
         self._bump("ws_connections")
 
+    def record_kept(self, tool: str, placeholders: list[str]) -> None:
+        with self._lock:
+            self._n["kept_masked"] += len(placeholders)
+            self._kept.update(f"{ph} ({tool})" for ph in placeholders)
+
     def snapshot(self) -> dict:
         with self._lock:
-            return {**self._n, "placeholders": sorted(self._placeholders, key=_placeholder_key)}
+            return {**self._n, "placeholders": sorted(self._placeholders, key=_placeholder_key),
+                    "kept": sorted(self._kept, key=_placeholder_key)}
 
 
 # --- certificates -----------------------------------------------------------------------------------------
@@ -1126,6 +1133,14 @@ class LiveProxy:
         if not ok:
             self._log(kind="warn", note=f"repo scan still running after {self.scan_wait:g}s; masking with what is known")
 
+    def _restorer(self, vault, sent: set[str], rid) -> StreamRestorer:
+        """A StreamRestorer for one answer: only placeholders sent on this connection, never into shell/web
+        tool calls (live_stream.DEFAULT_NO_RESTORE_TOOLS); what stays literal is counted and logged."""
+        def kept(tool: str, phs: list[str]) -> None:
+            self.stats.record_kept(tool, phs)
+            self._log(kind="kept", id=rid, tool=tool, placeholders=phs)
+        return StreamRestorer(vault, sent, on_kept=kept)
+
     def _vault_for(self, headers):
         """The vault of the project this request belongs to (live_vault.VaultSet.resolve), from Copilot's
         session id headers. A plain Vault (tests, single-vault use) serves every request."""
@@ -1325,7 +1340,7 @@ class LiveProxy:
             send(_head_bytes(status_line, base + ([("Content-Length", cl)] if cl is not None else [])))
         elif mime == "text/event-stream" and enc in ("", "identity"):
             stream_head(base)
-            restorer, parser, last_name = StreamRestorer(vault, sent), SSEParser(), None
+            restorer, parser, last_name = self._restorer(vault, sent, rid), SSEParser(), None
             raw = bytearray()
             for piece in _iter_body(reader, kind, length):
                 total += len(piece)
@@ -1361,7 +1376,7 @@ class LiveProxy:
                 except ValueError:
                     self._log(kind="warn", id=rid, note="unparsable JSON answer passed through")
                 else:
-                    restored = vault.restore_json(obj, allowed=sent)
+                    restored = self._restorer(vault, sent, rid).restore_obj(obj)
                     if restored != obj:
                         body = _dump_json(restored)
             send(_head_bytes(status_line, hdrs + [("Content-Length", str(len(body)))]) + body)
@@ -1399,7 +1414,7 @@ class LiveProxy:
         threads at once). Client → model text: masked. Model → client text: restored, only placeholders
         that went up on this connection (sent)."""
         usock, ureader = up.sock, up.reader
-        restorer = StreamRestorer(vault, sent)
+        restorer = self._restorer(vault, sent, None)
         sides = {"c": (csock, creader), "u": (usock, ureader)}
         frags: dict[str, list | None] = {"c": None, "u": None}  # [opcode, [payloads], size]
         got_close = {"c": False, "u": False}
@@ -1460,7 +1475,7 @@ class LiveProxy:
                 for o in restorer.on_event(obj):
                     to_client(1, _dump_json(o))
             else:  # JSON but not an object: restore the parsed value (sees \\u003c, inserts values escaped)
-                restored = vault.restore_json(obj, allowed=sent)
+                restored = restorer.restore_obj(obj)
                 to_client(1, msg if restored == obj else _dump_json(restored))
 
         def flush_restorer() -> None:

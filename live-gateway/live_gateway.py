@@ -49,7 +49,7 @@ PROXY_VARS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
 # ...and set again to loopback only: plain-http localhost traffic (the agent curling its own dev server)
 # never leaves the machine, and the proxy would answer it 405.
 LOOPBACK_NO_PROXY = "localhost,127.0.0.1,::1"
-STAT_KEYS = ("model_calls", "masked", "telemetry_blocked", "failed_closed", "upstream_errors")
+STAT_KEYS = ("model_calls", "masked", "telemetry_blocked", "failed_closed", "upstream_errors", "kept_masked")
 
 
 def log_err(msg: str) -> None:
@@ -63,7 +63,7 @@ def notice(session_id: str, text: str) -> dict:
 
 
 def _ph_key(ph: str):
-    m = PLACEHOLDER.fullmatch(ph)
+    m = PLACEHOLDER.match(ph)  # also "<SECRET_N> (tool)" entries
     return (0, int(m.group(1))) if m else (1, ph)
 
 
@@ -162,6 +162,11 @@ class LiveGateway:
             listed = ", ".join(new[:MAX_LISTED]) + (", …" if len(new) > MAX_LISTED else "")
             masked += f" (first sent this turn: {listed})"
         parts.append(masked)
+        kept = sorted(set(after.get("kept", [])) - set(before.get("kept", [])), key=_ph_key)
+        if kept:
+            listed = ", ".join(kept[:MAX_LISTED]) + (", …" if len(kept) > MAX_LISTED else "")
+            parts.append(f"⚠️ kept masked in shell/web tool calls: {listed} (secrets are put back only into "
+                         f"file edits and text)")
         if d["telemetry_blocked"]:
             parts.append(f"telemetry blocked {d['telemetry_blocked']}×")
         if d["failed_closed"]:

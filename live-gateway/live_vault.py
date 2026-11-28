@@ -42,6 +42,13 @@ MASK_SKIP = frozenset({"model", "type", "role", "id", "call_id", "item_id", "too
 RESTORE_SKIP = frozenset({"encrypted_content", "signature", "obfuscation", "id", "item_id", "call_id"})
 # Values that are JSON source text (tool-call arguments): a value goes in JSON-escaped.
 JSON_SOURCE_KEYS = frozenset({"arguments", "partial_json"})
+# Copilot's own system prompt and tool schemas (~88 KB, the same in every request): the detector is not run
+# on them, only known values and literal placeholders are masked there. Their text is Copilot's, not the
+# user's, and the regex detector misreads it ("Co-authored-by: Copilot" made the word "Copilot" a secret of
+# every project). The repo's instruction files that Copilot pastes in are covered by the repo scan.
+SYSTEM_KEYS = frozenset({"instructions", "tools", "system"})       # top-level request keys
+SYSTEM_ROLES = frozenset({"system", "developer"})                  # message roles in messages[] / input[]
+MESSAGE_LIST_KEYS = frozenset({"messages", "input"})
 # A whole string that is a base64 data URL and nothing else (image payloads). Skipped only under the keys
 # the APIs put images in: anywhere else (tool output starting with "data:…;base64,") it is masked as text.
 DATA_URL = re.compile(r"data:[^,;]{0,100}(?:;[^,;]{0,100})*;base64,[A-Za-z0-9+/]*={0,2}", re.I)
@@ -66,6 +73,20 @@ def _escaped_forms(value: str) -> set[str]:
     """How a value looks inside JSON text: escaped (\\, \", \n, ...), and also with non-ASCII as \\uXXXX
     (ensure_ascii, as vault.json and many tools write it)."""
     return {_json_escape(value), json.dumps(value)[1:-1]}
+
+
+def _system_parts(obj) -> frozenset:
+    """ids of the parts of a request that are Copilot's own system prompt (see SYSTEM_KEYS)."""
+    if not isinstance(obj, dict):
+        return frozenset()
+    # Containers only: str objects can be shared (interned), so top-level system strings are matched by
+    # key in the walkers (SYSTEM_KEYS at the root), never by id.
+    ids = {id(obj[k]) for k in SYSTEM_KEYS if isinstance(obj.get(k), (dict, list))}
+    for k in MESSAGE_LIST_KEYS:
+        if isinstance(obj.get(k), list):
+            ids.update(id(m) for m in obj[k]
+                       if isinstance(m, dict) and isinstance(m.get("role"), str) and m["role"] in SYSTEM_ROLES)
+    return frozenset(ids)
 
 
 def _skip_mask(key, o: str) -> bool:
@@ -275,25 +296,29 @@ class Vault:
                 values[(s, e)] = v
         return values, new
 
-    def _maskable(self, obj, key=None):
-        """(string, is JSON source) for every string mask_json would mask."""
+    def _maskable(self, obj, key=None, detect=True, system=frozenset(), depth=0):
+        """(string, is JSON source, run the detector?) for every string mask_json would mask."""
+        if id(obj) in system:
+            detect = False
         if isinstance(obj, str):
             if not _skip_mask(key, obj):
-                yield obj, key in JSON_SOURCE_KEYS
+                yield obj, key in JSON_SOURCE_KEYS, detect
         elif isinstance(obj, list):
             for v in obj:
-                yield from self._maskable(v, key)
+                yield from self._maskable(v, key, detect, system, depth + 1)
         elif isinstance(obj, dict):
+            root = key is None and system is not None and depth == 0
             for k, v in obj.items():
-                yield from self._maskable(v, k)
+                yield from self._maskable(v, k, detect and not (root and k in SYSTEM_KEYS), system, depth + 1)
 
     def learn_json(self, obj) -> int:
         """Run the detector over every maskable string and add what it finds, masking nothing yet. The
         first pass of masking a whole request: a value the detector only recognises in a later string
         (KEY=value tool output) is then masked in the earlier ones (the user prompt) of the same request."""
         new = False
-        for text, esc in self._maskable(obj):
-            new |= self._learn(text, esc)[1]
+        for text, esc, detect in self._maskable(obj, system=_system_parts(obj)):
+            if detect:
+                new |= self._learn(text, esc)[1]
         if new:
             self.save()
         return int(new)
@@ -304,7 +329,7 @@ class Vault:
             self.save()
         return int(new)
 
-    def mask_text(self, text: str, json_escape: bool = False) -> tuple[str, list[str]]:
+    def mask_text(self, text: str, json_escape: bool = False, detect: bool = True) -> tuple[str, list[str]]:
         """Replace secrets with placeholders. Returns (masked text, one placeholder per replaced span).
 
         Spans (overlaps merged): detector findings, every occurrence of a known vault value, and literal
@@ -315,7 +340,8 @@ class Vault:
         """
         if not text:
             return text, []
-        values, new = self._learn(text, json_escape)
+        # detect=False (Copilot's system prompt): only known values and literal placeholders.
+        values, new = self._learn(text, json_escape) if detect else ({}, False)
         # Known values only after the detector's were added: a value found once is masked everywhere.
         rx, forms = self._known(json_escape)
         spans = list(values)
@@ -364,18 +390,22 @@ class Vault:
         everywhere, so a value found late in the request is not sent bare where it appeared earlier."""
         used: list[str] = []
         self.learn_json(obj if _key is None else {_key: obj})
+        system = _system_parts(obj) if _key is None else frozenset()
 
-        def walk(o, key):
+        def walk(o, key, detect=True):
+            if id(o) in system:
+                detect = False
             if isinstance(o, str):
                 if _skip_mask(key, o):
                     return o
-                masked, phs = self.mask_text(o, json_escape=key in JSON_SOURCE_KEYS)
+                masked, phs = self.mask_text(o, json_escape=key in JSON_SOURCE_KEYS, detect=detect)
                 used.extend(phs)
                 return masked
             if isinstance(o, list):
-                return [walk(v, key) for v in o]
+                return [walk(v, key, detect) for v in o]
             if isinstance(o, dict):
-                return {k: walk(v, k) for k, v in o.items()}
+                root = o is obj and _key is None
+                return {k: walk(v, k, detect and not (root and k in SYSTEM_KEYS)) for k, v in o.items()}
             return o
 
         return walk(obj, _key), used

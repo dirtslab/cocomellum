@@ -245,6 +245,31 @@ class VaultTest(TempDirCase):
                           "delta": '{"command":"printf %s \'<SECRET_1>\' \'<SECRET_2>\' > leak.txt"}'})
         self.assertEqual(json.loads(out[0]["delta"])["command"], "printf %s '<SECRET_1>' '<SECRET_2>' > leak.txt")
 
+    def test_system_prompt_is_not_learned_from_but_known_values_are_masked(self):
+        """Copilot's own instructions/tools/system messages: no detector (its "Co-authored-by: Copilot" line
+        made "Copilot" a secret), but values the vault already knows are still masked there."""
+        v = self.vault()
+        v.add_values(["KnownRepoPw77"])                                       # e.g. from the repo scan
+        req = {
+            "instructions": "Commit trailer:\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\n"
+                            "Repo notes: db password: KnownRepoPw77",
+            "tools": [{"type": "function", "name": "bash", "description": "token: ExampleTok3n9 in docs"}],
+            "system": "auth: SomethingElse1",
+            "input": [{"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "pass: DevRole99"}]},
+                      {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "password: UserPw4242"}]}],
+        }
+        masked, used = v.mask_json(req)
+        self.assertEqual(set(v.mapping().values()), {"KnownRepoPw77", "UserPw4242"})  # only the user's text taught it
+        self.assertIn("Co-authored-by: Copilot <223556219", masked["instructions"])
+        self.assertIn("db password: <SECRET_1>", masked["instructions"])           # known value still masked
+        self.assertIn("ExampleTok3n9", masked["tools"][0]["description"])
+        self.assertEqual(masked["system"], "auth: SomethingElse1")
+        self.assertEqual(masked["input"][0]["content"][0]["text"], "pass: DevRole99")
+        self.assertEqual(masked["input"][1]["content"][0]["text"], "password: <SECRET_2>")
+        # the same text as a user message is learned as usual
+        self.assertEqual(v.mask_json({"input": [{"role": "user", "content": "pass: DevRole99"}]})[0]["input"][0]["content"],
+                         "pass: <SECRET_3>")
+
     def test_value_found_late_in_request_masked_early_too(self):
         """Two passes: the detector only recognises the value in the later KEY=value tool output; the
         earlier user message of the same request must not carry it bare."""
@@ -579,7 +604,7 @@ class ResponsesStreamTest(TempDirCase):
         deltas = pieces(masked, [3, j, j + 4, j + 7, j + 10, i + 4, i + 10])
         self.assertIn("<SEC", deltas)
         self.assertIn("RET_1>", "".join(deltas[-3:]))
-        item = {"type": "function_call", "id": self.ITEM, "call_id": "call_1", "name": "bash", "arguments": "",
+        item = {"type": "function_call", "id": self.ITEM, "call_id": "call_1", "name": "str_replace_editor", "arguments": "",
                 "status": "in_progress"}
         out = self.run_events(self.responses("function_call_arguments", "response.function_call_arguments.done",
                                              "arguments", item, deltas))
@@ -597,7 +622,7 @@ class ResponsesStreamTest(TempDirCase):
     def test_function_call_arguments_every_chunk_size(self):
         masked = json.dumps({"command": "printf '%s' <SECRET_2><SECRET_1> <SECRET_9>"})
         want = {"command": f"printf '%s' {QUOTED}hunter2xyz <SECRET_9>"}
-        item = {"type": "function_call", "id": self.ITEM, "arguments": ""}
+        item = {"type": "function_call", "id": self.ITEM, "name": "str_replace_editor", "arguments": ""}
         for n in range(1, 16):
             deltas = chunked(masked, n)
             out = self.run_events(self.responses("function_call_arguments",
@@ -700,6 +725,24 @@ class ResponsesStreamTest(TempDirCase):
         self.assertEqual(out[0]["delta"], "hunter2xyz ok")
 
 
+class ToolSchemaEchoTest(TempDirCase):
+    def test_response_created_with_list_typed_json_schema(self):
+        """Live regression: response.created echoes Copilot's tool schemas, where JSON-schema "type" can be a
+        list (["string", "null"]); the tool policy must not choke on it (it raised TypeError and broke the stream)."""
+        v = self.vault()
+        v.add_values(["hunter2xyz"])
+        r = StreamRestorer(v, allowed={"<SECRET_1>"})
+        created = {"type": "response.created", "sequence_number": 0, "response": {"id": "r", "output": [], "tools": [
+            {"type": "function", "name": "bash", "parameters": {"type": "object", "properties": {
+                "timeout": {"type": ["integer", "null"]}, "mode": {"type": ["string", "null"], "enum": ["a", None]}}}},
+            {"type": ["custom", "x"], "name": "apply_patch"}]}}
+        self.assertEqual(r.on_event(created), [created])
+        delta = {"type": "content_block_delta", "index": 0, "delta": {"type": ["text_delta"], "text": "<SECRET_1>"}}
+        self.assertEqual(len(r.on_event(delta)), 1)
+        self.assertEqual(v.mask_json({"input": [{"role": ["user"], "content": "password: Pw12345678"}]})[0]["input"][0]["content"],
+                         "password: <SECRET_2>")
+
+
 class ChatAndAnthropicStreamTest(TempDirCase):
     def setUp(self):
         super().setUp()
@@ -730,7 +773,7 @@ class ChatAndAnthropicStreamTest(TempDirCase):
         chunks = [self.chunk({"role": "assistant", "content": ""})]
         chunks += [self.chunk({"content": c}) for c in chunked(text, 4)]
         chunks.append(self.chunk({"tool_calls": [{"index": 0, "id": "call_9", "type": "function",
-                                                  "function": {"name": "bash", "arguments": ""}}]}))
+                                                  "function": {"name": "str_replace_editor", "arguments": ""}}]}))
         chunks += [self.chunk({"tool_calls": [{"index": 0, "function": {"arguments": c}}]})
                    for c in chunked(args, 3)]
         chunks.append(self.chunk({}, finish="tool_calls"))
