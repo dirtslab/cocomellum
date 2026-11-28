@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Register this checkout's gateway as an ACP agent in JetBrains Air (~/.jetbrains/acp.json).
 
-Usage: bin/install-air ["Agent Name"]   (default "Co-Co Mellum"; restart the IDE afterwards)
+Usage: bin/install-air ["Agent Name"] [launcher]   (restart the IDE afterwards)
+    bin/install-air                                   "Co-Co Mellum" -> bin/gateway-acp (shadow copy)
+    bin/install-air "Co-Co Mellum Live" gateway-live  the live gateway (notes/live-gateway.md)
 
-Merges one entry and points it at this checkout's bin/gateway-acp. Other agents, and any "args"/"env"
-already on this entry (e.g. MELLUM_KEY), are kept.
+Merges one entry and points it at this checkout's bin/<launcher> (default gateway-acp). Other agents, and any
+"args"/"env" already on this entry (e.g. MELLUM_KEY), are kept.
 """
 import json
 import os
@@ -12,7 +14,13 @@ import sys
 from pathlib import Path
 
 name = sys.argv[1] if len(sys.argv) > 1 else "Co-Co Mellum"
-launcher = Path(__file__).resolve().parent / "gateway-acp"
+launcher_name = sys.argv[2] if len(sys.argv) > 2 else "gateway-acp"
+bin_dir = Path(__file__).resolve().parent
+launcher = bin_dir / launcher_name
+if "/" in launcher_name or launcher_name in ("", ".", "..", "install-air") or not launcher.is_file() \
+        or not os.access(launcher, os.X_OK):
+    sys.exit(f"install-air: no launcher {launcher_name!r} in {bin_dir} "
+             f"(choose from: {', '.join(sorted(p.name for p in bin_dir.glob('gateway-*')))})")
 cfg_path = Path.home() / ".jetbrains" / "acp.json"
 
 cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}

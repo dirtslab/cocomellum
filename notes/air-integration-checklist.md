@@ -73,6 +73,9 @@ Env vars: `MPG_CACHE` (default `~/.cache/mpg`), `MPG_DETECTOR` (a `starter/detec
 
 **Minimum viable bonus:** steps 0–3 and 5.
 
+Second mode, not started: proxy the LLM API instead of wrapping the agent (OpenAI-compatible endpoint,
+streaming, Copilot BYOK). Plan in [`llm-api-proxy-plan.md`](llm-api-proxy-plan.md).
+
 ---
 
 ## 0. Pick the downstream agent · ✅
