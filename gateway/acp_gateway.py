@@ -1,0 +1,201 @@
+"""Privacy rules for the ACP proxy. acp_proxy.py moves bytes; this module decides what crosses.
+
+Step 2 (seal off the real repo), see notes/air-integration-checklist.md:
+  * session/new and session/load: build the sanitized shadow copy, point the agent at it
+  * every AIR→AGENT string: real repo path → shadow path, so the agent never learns where the real repo is
+  * drop Air's mcpServers (jetbrains_air_ide reads the real project, bypassing the proxy)
+  * permission requests for paths outside the shadow copy: reject them ourselves
+  * block allow-all (config option and slash commands): with it Copilot reads anywhere without asking
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import sys
+from dataclasses import dataclass
+
+from shadow import Workspace
+
+AIR, AGENT = "air", "agent"
+
+# Slash commands that switch off Copilot's permission prompts. Removed from Air's command list and refused
+# in prompts. MPG_PERMIT_ALLOW_ALL=1 lifts the block (then paths outside the shadow are no longer guarded).
+BLOCKED_COMMANDS = {"allow-all", "yolo", "permissions"}
+PERMIT_ALLOW_ALL = os.environ.get("MPG_PERMIT_ALLOW_ALL") == "1"
+
+
+@dataclass
+class Out:
+    target: str  # AIR or AGENT
+    msg: dict
+    synthetic: bool = False  # produced by the proxy, not relayed
+
+
+def log_err(msg: str) -> None:
+    print(f"[gateway-acp] {msg}", file=sys.stderr, flush=True)
+
+
+def walk_strings(obj, fn):
+    """Apply fn to every string value in a JSON structure, in place where possible."""
+    if isinstance(obj, str):
+        return fn(obj)
+    if isinstance(obj, list):
+        for i, v in enumerate(obj):
+            obj[i] = walk_strings(v, fn)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            obj[k] = walk_strings(v, fn)
+    return obj
+
+
+def error_reply(req: dict, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": -32000, "message": f"Co-Co Mellum: {message}"}}
+
+
+def notice(session_id: str, text: str) -> dict:
+    """A line in Air's chat from the gateway itself."""
+    return {"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": session_id,
+        "update": {"sessionUpdate": "agent_message_chunk",
+                   "content": {"type": "text", "text": f"\n\n> **Co-Co Mellum:** {text}\n\n"}}}}
+
+
+class Gateway:
+    def __init__(self, note=lambda text: None):
+        self.note = note                         # writes to the traffic log
+        self.workspaces: dict[str, Workspace] = {}  # realpath → workspace
+        self.sessions: dict[str, Workspace] = {}    # sessionId → workspace
+        self.pending_new: dict = {}                  # session/new request id → workspace
+        self.extra_roots: set[str] = set()           # Air's _meta.additionalRoots (JetBrains skill dirs)
+        self._path_re = None
+        self._lock = asyncio.Lock()
+
+    # ── workspaces and path rewriting ──────────────────────────────────────────────────────────────
+
+    def _register(self, cwd: str) -> Workspace:
+        ws = Workspace(cwd)
+        ws = self.workspaces.setdefault(str(ws.real), ws)
+        self._path_re = None
+        return ws
+
+    async def _ensure_built(self, cwd: str) -> Workspace:
+        async with self._lock:
+            ws = self._register(cwd)
+            if not ws.built:
+                stats = await asyncio.to_thread(ws.build)
+                msg = (f"shadow {ws.shadow}: {stats['files']} files, {stats['values']} masked values "
+                       f"({stats['occurrences']} occurrences in {stats['masked_files']} files), "
+                       f"skipped {stats['skipped']}, {stats['seconds']} s, detector {stats['detector']}")
+                log_err(msg)
+                self.note(msg)
+            return ws
+
+    def to_shadow(self, s: str) -> str:
+        if not self.workspaces:
+            return s
+        if self._path_re is None:
+            pairs = {}
+            for ws in self.workspaces.values():
+                pairs[ws.given] = pairs[str(ws.real)] = str(ws.shadow)
+            # longest first, and only whole path components: /repo must not match /repo2
+            keys = sorted(pairs, key=len, reverse=True)
+            self._path_re = (re.compile("|".join(re.escape(k) for k in keys) + r"(?![\w.\-])"), pairs)
+        rx, pairs = self._path_re
+        return rx.sub(lambda m: pairs[m.group(0)], s)
+
+    def _inside_allowed(self, path: str, ws: Workspace | None) -> bool:
+        if not os.path.isabs(path):
+            if ws is None:
+                return True  # relative to the agent's cwd, which is a shadow dir
+            path = os.path.join(ws.shadow, path)
+        path = os.path.normpath(path)
+        roots = [str(w.shadow) for w in self.workspaces.values()] + list(self.extra_roots)
+        return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
+
+    # ── AIR → AGENT ────────────────────────────────────────────────────────────────────────────────
+
+    async def from_air(self, msg: dict) -> list[Out]:
+        method, params = msg.get("method"), msg.get("params") or {}
+
+        if method in ("session/new", "session/load") and isinstance(params.get("cwd"), str):
+            try:
+                ws = await self._ensure_built(params["cwd"])
+            except Exception as e:  # never fall back to forwarding the real cwd
+                log_err(f"cannot build shadow for {params['cwd']}: {e!r}")
+                return [Out(AIR, error_reply(msg, f"could not prepare the sanitized workspace: {e}"), True)]
+            dropped = [s.get("name") for s in params.get("mcpServers") or []]
+            if dropped:
+                self.note(f"dropped mcpServers {dropped}")
+            params["mcpServers"] = []
+            self.extra_roots.update(r for r in (params.get("_meta") or {}).get("additionalRoots") or []
+                                    if isinstance(r, str))
+            if method == "session/new":
+                self.pending_new[msg.get("id")] = ws
+            elif params.get("sessionId"):
+                self.sessions[params["sessionId"]] = ws
+
+        elif method == "session/list" and isinstance(params.get("cwd"), str):
+            self._register(params["cwd"])  # path only; the shadow is built when a session uses it
+
+        elif method == "session/set_config_option" and not PERMIT_ALLOW_ALL \
+                and params.get("configId") == "allow_all" and params.get("value") not in ("off", False):
+            self.note("refused allow_all")
+            return [Out(AIR, error_reply(msg, "allow-all is disabled: it would let the agent read files outside "
+                                              "the sanitized workspace without asking."), True)]
+
+        elif method == "session/prompt" and not PERMIT_ALLOW_ALL:
+            first = next((b.get("text", "") for b in params.get("prompt") or [] if b.get("type") == "text"), "")
+            cmd = first.lstrip().split(maxsplit=1)[0][1:] if first.lstrip().startswith("/") else ""
+            if cmd in BLOCKED_COMMANDS:
+                self.note(f"refused /{cmd}")
+                return [Out(AIR, error_reply(msg, f"/{cmd} is disabled: it switches off the permission prompts "
+                                                  "that keep the agent inside the sanitized workspace."), True)]
+
+        walk_strings(msg, self.to_shadow)
+        return [Out(AGENT, msg)]
+
+    # ── AGENT → AIR ────────────────────────────────────────────────────────────────────────────────
+
+    async def from_agent(self, msg: dict) -> list[Out]:
+        method, params = msg.get("method"), msg.get("params") or {}
+
+        if "result" in msg and msg.get("id") in self.pending_new:
+            ws = self.pending_new.pop(msg["id"])
+            sid = (msg.get("result") or {}).get("sessionId")
+            if sid:
+                self.sessions[sid] = ws
+        elif "error" in msg:
+            self.pending_new.pop(msg.get("id"), None)
+
+        if method == "session/request_permission":
+            ws = self.sessions.get(params.get("sessionId"))
+            tc = params.get("toolCall") or {}
+            raw = tc.get("rawInput") if isinstance(tc.get("rawInput"), dict) else {}
+            paths = [loc.get("path") for loc in tc.get("locations") or [] if isinstance(loc, dict)]
+            for key in ("path", "paths"):
+                v = raw.get(key)
+                paths += v if isinstance(v, list) else [v]
+            outside = list(dict.fromkeys(p for p in paths
+                                         if isinstance(p, str) and p and not self._inside_allowed(p, ws)))
+            if outside:
+                reject = next((o for o in params.get("options") or [] if o.get("kind") == "reject_once"), None)
+                outcome = ({"outcome": "selected", "optionId": reject["optionId"]} if reject
+                           else {"outcome": "cancelled"})
+                self.note(f"rejected access outside the shadow: {outside}")
+                reply = {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"outcome": outcome}}
+                out = [Out(AGENT, reply, True)]
+                if params.get("sessionId"):
+                    out.append(Out(AIR, notice(params["sessionId"],
+                                               f"blocked the agent from accessing `{', '.join(outside)}` "
+                                               "(outside the sanitized workspace)."), True))
+                return out
+
+        if method == "session/update" and not PERMIT_ALLOW_ALL:
+            upd = params.get("update") or {}
+            if upd.get("sessionUpdate") == "available_commands_update":
+                upd["availableCommands"] = [c for c in upd.get("availableCommands") or []
+                                            if c.get("name") not in BLOCKED_COMMANDS]
+
+        return [Out(AIR, msg)]

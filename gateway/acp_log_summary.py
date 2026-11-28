@@ -31,6 +31,8 @@ def main() -> int:
         if d == "PROXY":
             notes.append(e["note"])
             continue
+        if e.get("forwarded"):  # rewritten copy of a message already counted
+            continue
         if "raw" in e:
             raw += 1
             continue
@@ -42,7 +44,7 @@ def main() -> int:
             if e["method"] == "session/update":
                 updates[msg.get("params", {}).get("update", {}).get("sessionUpdate", "?")] += 1
         else:  # response: it travels opposite to its request
-            other = "AIR→AGENT" if d == "AGENT→AIR" else "AGENT→AIR"
+            other = "AIR→AGENT" if d in ("AGENT→AIR", "PROXY→AIR") else "AGENT→AIR"
             req = pending.get((other, e.get("id")), "?")
             kind = "error" if "error" in msg else "result"
             methods[(d, f"  ↳ {kind} of {req}")] += 1

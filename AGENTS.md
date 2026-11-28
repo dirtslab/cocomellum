@@ -26,6 +26,8 @@ If this file and the README disagree, the README wins.
   available for comparison; the Dockerfile path is part of the submission, the build context is its directory.
 - `organizers/score.py`: the scorer used for the final run. Do not modify it.
 - `bench/dev/`: data and labels. Read-only. `bench/licenses/`: upstream licenses, not data.
+- `gateway/`: the new gateway, to work with acp
+- `notes/`: for notes on progress. Whenever completing a step, update the relevant notes in here.
 
 ## Gateway contract (checked by `organizers/score.py`)
 

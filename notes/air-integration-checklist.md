@@ -43,13 +43,24 @@ local `~/.jetbrains/acp.json`.
 Traffic logs: `~/.cache/mpg/logs/acp-*.jsonl` (mode 0600, they hold real unsanitized traffic). Summary of the
 newest one: `python3 gateway/acp_log_summary.py`.
 
+Code: `gateway/acp_proxy.py` (transport, `--transparent` = step 1 behaviour), `gateway/acp_gateway.py` (privacy
+rules), `gateway/shadow.py` (shadow copy). Test without the IDE:
+
+```bash
+python3 gateway/acp_smoke.py --cwd REPO --prompt "Run exactly this shell command: cat .env" \
+  -- bin/gateway-acp --downstream ~/.local/bin/copilot-acp --acp --stdio
+```
+
+Env vars: `MPG_CACHE` (default `~/.cache/mpg`), `MPG_DETECTOR` (a `starter/detectors.py` key, default `regex`),
+`MPG_PERMIT_ALLOW_ALL=1` (lift the allow-all block), `MPG_ACP_LOG` (log path).
+
 ## Overview
 
 | Step | Task | Time | Priority |
 |------|------|------|----------|
 | 0 | Pick downstream agent | ~10 min | ✅ done (Copilot CLI) |
 | 1 | Transparent logging proxy | ~1 h | ✅ done |
-| 2 | Shadow workspace + seal off the real repo | ~1.5–2 h | Must |
+| 2 | Shadow workspace + seal off the real repo | ~1.5–2 h | ✅ done (Air check pending) |
 | 3 | Restore on the way back (streaming-safe) | ~1–1.5 h | Must |
 | 4 | Sanitize user input | ~30 min | Robustness |
 | 5 | Sync edits back to the real repo | ~1–1.5 h | Must |
@@ -106,21 +117,47 @@ One turn ("change the createError error text") produced: `initialize`, `session/
    and `session/set_config_option`; Copilot advertises `loadSession: true`. Permission requests and Air's
    answers (`{"outcome": {"outcome": "selected", "optionId": "allow_once"}}`) relay fine.
 
-## 2. Shadow workspace + seal off the real repo · ~1.5–2 h
+## 2. Shadow workspace + seal off the real repo · ✅
 
-- [ ] On `session/new` (and `session/load`): take `cwd`, copy the repo to `~/.cache/mpg/<hash>/` and sanitize
-      the copy. Keep `mapping.json` **outside** the shadow dir.
-- [ ] Rewrite real path → shadow path in **every** `AIR→AGENT` string (plain substring), not only `cwd`.
-      Covers `session/list` and `session/load` too. Keep a `sessionId → (real, shadow)` table.
-- [ ] Strip `jetbrains_air_ide` (or all of `mcpServers`) from `session/new` and `session/load` (finding 2).
-- [ ] Permission requests whose paths are outside the shadow dir: answer the agent with a reject option
-      yourself, don't forward them to Air.
-- [ ] Decide on `allow_all`: block `session/set_config_option allow_all=on`, or accept that Copilot can then
-      read outside the shadow dir without asking (finding 3).
-- [ ] Use regex/entropy only at first (no Mellum) to iterate quickly.
+- [x] On `session/new` and `session/load`: copy the repo to `~/.cache/mpg/shadow/<name>-<hash>/` and sanitize
+      the copy (`gateway/shadow.py`, same rules as the starter's `sanitize`). Mapping in
+      `~/.cache/mpg/maps/<name>-<hash>.json` (0600), outside the shadow dir, reused on rebuild so placeholder
+      numbers stay stable. Not copied: `.git` (history can't be sanitized), `node_modules`, venvs, caches,
+      `.idea`, symlinks, files > 5 MB. Built once per repo per gateway process.
+- [x] Real path → shadow path in **every** `AIR→AGENT` string, both the path Air sends and its realpath, whole
+      path components only (`/repo` doesn't match `/repo2`). `sessionId → workspace` table kept.
+- [x] All `mcpServers` dropped from `session/new` and `session/load` (Air only sends `jetbrains_air_ide`).
+- [x] Permission requests with paths outside the shadow dir (and outside Air's `additionalRoots` skill dirs) are
+      answered `reject_once` by the gateway and never reach Air; Air gets a "Co-Co Mellum: blocked …" line.
+- [x] `allow_all` decided: **blocked**. `session/set_config_option allow_all=on` and the `/allow-all`, `/yolo`,
+      `/permissions` commands get an error, and those commands are removed from Air's command list.
+      `MPG_PERMIT_ALLOW_ALL=1` lifts it.
+- [x] Detector: `starter/detectors.py` `regex` by default (no Mellum yet).
+- [x] Failing to build the shadow (missing `cwd`, `cwd` containing the cache) returns an error to Air; the real
+      `cwd` is never forwarded as a fallback.
+- [x] The downstream agent gets the gateway's environment minus `MELLUM_*`, `MPG_*`, `GATEWAY_*`: Copilot runs
+      `env` unprompted, so it would otherwise see `MELLUM_KEY` once it is set in `acp.json`.
+- [x] Check in Air: shadow built, `cwd` rewritten, `jetbrains_air_ide` dropped, and
+      `cat conf/5fb5a784.env` (bench repo `02dfa7ec`) shows `<SECRET_N>` in Air's tool card (2026-11-28).
 
 **Done when:** asking the agent to print `.env` shows `<SECRET_N>`, its `pwd` shows the shadow path, and no
-`jetbrains_air_ide` tools are available to it.
+`jetbrains_air_ide` tools are available to it. ✅ All three verified live with Copilot CLI 1.0.117; no real
+secret appeared anywhere in the traffic log.
+
+### Findings from step 2
+
+- **Copilot checks paths inside shell commands too**: `cat /etc/hostname` triggers the same "Access paths outside
+  trusted directories" request as its file viewer, so the gateway's reject covers both.
+- **A rejected tool call ends Copilot's turn** ("Operation cancelled by user", `stopReason: end_turn`), even if the
+  prompt had more steps. Keep demo prompts to one thing per turn.
+- **Copilot runs `env` on its own** when asked about ".env" files; the process environment is a leak channel
+  (handled by scrubbing, see above). Air's environment also gives it `SSH_AUTH_SOCK` and `GIT_ASKPASS`.
+- **Copilot refuses to print `.env` "verbatim"** in its answer (safety). Use a shell command (`cat .env`) or an edit
+  task in the demo; the tool output shows exactly what the agent saw.
+- **Copilot's built-in GitHub MCP server stays** (remote GitHub API, not the local disk). `--disable-builtin-mcps`
+  on the downstream command would remove it too.
+- **Until steps 3 and 5 exist**, Air shows placeholders and shadow paths, and edits stay in the shadow copy:
+  they do not reach the real repo yet.
 
 ## 3. Restore on the way back · ~1–1.5 h
 
