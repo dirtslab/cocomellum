@@ -61,8 +61,8 @@ Env vars: `MPG_CACHE` (default `~/.cache/mpg`), `MPG_DETECTOR` (a `starter/detec
 | 0 | Pick downstream agent | ~10 min | ✅ done (Copilot CLI) |
 | 1 | Transparent logging proxy | ~1 h | ✅ done |
 | 2 | Shadow workspace + seal off the real repo | ~1.5–2 h | ✅ done (Air check pending) |
-| 3 | Restore on the way back (streaming-safe) | ~1–1.5 h | Must |
-| 4 | Sanitize user input | ~30 min | Robustness |
+| 3 | Restore on the way back (streaming-safe) | ~1–1.5 h | ✅ done (Air check pending) |
+| 4 | Warn before a secret in the prompt reaches Copilot | ~1–1.5 h | Feature |
 | 5 | Sync edits back to the real repo | ~1–1.5 h | Must |
 | 6 | Mellum within rate limits | ~1 h | Robustness |
 | 7 | Session lifecycle and edge cases | if time | Robustness |
@@ -156,31 +156,73 @@ secret appeared anywhere in the traffic log.
   task in the demo; the tool output shows exactly what the agent saw.
 - **Copilot's built-in GitHub MCP server stays** (remote GitHub API, not the local disk). `--disable-builtin-mcps`
   on the downstream command would remove it too.
-- **Until steps 3 and 5 exist**, Air shows placeholders and shadow paths, and edits stay in the shadow copy:
-  they do not reach the real repo yet.
+- **Until step 5 exists**, edits stay in the shadow copy: they do not reach the real repo yet. (Air's diff view
+  already shows real values and paths since step 3, which makes it look as if the edit landed. It didn't.)
 
-## 3. Restore on the way back · ~1–1.5 h
+## 3. Restore on the way back · ✅
 
-- [ ] Recursive string walker that applies `restore()` to every `AGENT→AIR` string
-      (skip `id`, `method`, `jsonrpc`, `sessionId`, `toolCallId`).
-- [ ] Streaming-safe restore for `agent_message_chunk` and `agent_thought_chunk`: per session, hold back a
-      trailing partial `<…` that could still become a placeholder, prepend it to the next chunk, flush it at
-      turn end (finding 4).
-- [ ] Rewrite shadow paths to real paths as a plain substring, also the form **without** the leading `/`
-      (git diffs `a/home/...`). Covers all fields in finding 5, `sessions[].cwd` in the `session/list` result,
-      and permission requests shown to Air.
+- [x] Every `AGENT→AIR` string goes through `restore()` (skips `id`, `method`, `jsonrpc`, `sessionId`,
+      `toolCallId`), with the mapping of **that message's session**: placeholder numbers are per workspace, so
+      `<SECRET_1>` means different values in two repos. Responses are tied to their session through the Air
+      request id. Messages without a session (e.g. a `session/list` result) get paths restored for every
+      workspace and placeholders only when there is a single workspace.
+- [x] Streaming-safe restore for `agent_message_chunk` and `agent_thought_chunk`: per session, the longest
+      trailing piece that could still become a placeholder (`<`, `<SEC`, `<SECRET_12`) or a shadow path is held
+      back and prepended to the next chunk. It is released before any other message of that session (tool call,
+      permission request, turn end), so the order in Air stays intact.
+- [x] Shadow paths → real paths as a plain substring of the path **without** the leading `/` (also covers git
+      diffs `a/home/...`), restored to the path as Air spelled it (symlinks included). Covers finding 5,
+      `sessions[].cwd` in `session/list` results, and permission requests shown to Air.
+- [x] Offline tests: `python3 -m unittest discover -s gateway -p 'test_acp_*.py' -v` (12 tests, steps 2–3).
+- [ ] Check in Air, 📸 screenshot for the demo.
 
 **Done when:** Air's chat, tool cards and diffs show real values and real paths while the agent log shows only
-placeholders and shadow paths.
-📸 Screenshot this for the demo.
+placeholders and shadow paths. ✅ Verified live with Copilot CLI 1.0.117 via `acp_smoke.py`: tool output and
+Copilot's own reply showed the real password on Air's side (6×, no placeholder, no shadow path); the agent side
+of the log had 0 real secrets, 6 placeholders, 0 real repo paths.
 
-## 4. Sanitize user input · ~30 min
+Demo prompt that works: `Run exactly this shell command and nothing else: pwd && cat config/app.yaml. Then reply
+with two lines: the directory printed by pwd, and the last line of the yaml output, both copied character for
+character.` Copilot refuses prompts that mention `.env` contents or name a key type ("Stripe key").
 
-- [ ] Sanitize `session/prompt` text and any attached resources (mapping lookup + regex). The test turn had
-      text only; check what Air sends when a file or selection is attached.
+## 4. Warn before a secret in the prompt reaches Copilot · ~1–1.5 h
+
+Decision: secrets the user types or pastes are **not** masked silently. A user may want to pass one on
+purpose, so the gateway asks instead of blocking.
+
+How: to Air, the gateway *is* the agent, and an ACP agent may send `session/request_permission` while Air waits
+on `session/prompt`. Air renders it as a dialog in the chat, like Copilot's "Access paths outside trusted
+directories" prompt in step 1. Known values matter more since step 3: Air now shows real values, which are
+exactly what a user would paste back.
+
+- [ ] **Spike in Air first:** does Air render a permission request for a tool call the gateway made up, show our
+      option names, and accept four options? Fallback: two options (`allow_once` "Send as is" /
+      `reject_once` "Mask and send"), or mask and post a notice line.
+- [ ] On `session/prompt`, find secrets in the **typed text**: values already in the session's mapping (whole
+      tokens, minimum length, so `app` or `1234` don't fire) plus detector hits (`MPG_DETECTOR`).
+- [ ] If there are any, hold the prompt. Send Air a `session/update` `tool_call` (kind `other`, title
+      "Co-Co Mellum: possible secrets in your message", content listing each finding with a short preview),
+      then `session/request_permission` for that tool call with options:
+      `send` "Send as is" (`allow_once`), `send_always` "Send as is, don't ask again this session"
+      (`allow_always`), `mask` "Replace with placeholders" (`allow_once`), `cancel` "Don't send"
+      (`reject_once`).
+- [ ] **Don't wait inside `from_air`:** Air's answer comes back on the same AIR→AGENT pump, so waiting there
+      deadlocks. Park the prompt; release it when the answer to our request id arrives.
+- [ ] Outcomes:
+      - send: forward unchanged
+      - mask: new values get new placeholders, saved to the mapping so restoring and step 5 work
+      - cancel: answer the `session/prompt` with `stopReason: "cancelled"`
+      - `session/cancel` while waiting: same as cancel
+      Finally, update the tool call to `completed`/`failed` so Air's card closes.
+- [ ] **Attached files and selections** (`resource` blocks; Copilot advertises `embeddedContext: true`) from inside
+      the project: mask silently and rewrite their paths. The agent sees those files masked in the shadow
+      anyway, so a dialog per attachment would be noise. First attach a file in Air and read the log to learn
+      the block format.
 - ~~Sanitize the content Air returns for `fs/read_text_file`~~: Copilot never calls it (finding 1).
 
-**Done when:** a secret pasted into the prompt never reaches the agent in plain text.
+**Done when:** pasting a key into the prompt brings up a Co-Co Mellum dialog in Air; "Send as is" delivers it
+unchanged, "Replace with placeholders" delivers `<SECRET_N>` while Air's chat shows the real value in the reply,
+and "Don't send" ends the turn without Copilot seeing anything.
 
 ## 5. Sync edits back to the real repo · ~1–1.5 h
 

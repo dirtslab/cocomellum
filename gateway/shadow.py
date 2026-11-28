@@ -57,12 +57,35 @@ class Workspace:
         self.map_path = CACHE / "maps" / f"{tag}.json"
         self.built = False
         self.stats: dict = {}
+        self._mapping: dict[str, str] | None = None
+        # Shadow → real path, without the leading "/": also covers git diffs ("a/home/...") and, because
+        # "/" + shadow_rel → "/" + real_rel, the absolute form. Restored to the path as Air spelled it
+        # (possibly through a symlink), so Air resolves it inside its project.
+        self.shadow_rel = str(self.shadow).lstrip("/")
+        self.real_rel = self.given.lstrip("/")
 
     def load_mapping(self) -> dict[str, str]:
         try:
             return json.loads(self.map_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
+
+    @property
+    def mapping(self) -> dict[str, str]:
+        if self._mapping is None:
+            self._mapping = self.load_mapping()
+        return self._mapping
+
+    def restore_paths(self, s: str) -> str:
+        return s.replace(self.shadow_rel, self.real_rel) if self.shadow_rel in s else s
+
+    def restore(self, s: str) -> str:
+        """Shadow paths → real paths, placeholders → real values. Unknown placeholders stay as they are."""
+        s = self.restore_paths(s)
+        if "<SECRET_" in s:
+            m = self.mapping
+            s = PLACEHOLDER.sub(lambda x: m.get(x.group(0), x.group(0)), s)
+        return s
 
     def _files(self):
         """Yield (rel, path) for every regular file to copy; count what is skipped."""
@@ -128,6 +151,7 @@ class Workspace:
 
         shutil.rmtree(self.shadow, ignore_errors=True)
         os.replace(tmp, self.shadow)
+        self._mapping = mapping
         self.built = True
         self.stats.update(files=len(files), masked_files=masked_files, occurrences=occurrences,
                           values=len(mapping), detector=DETECTOR, seconds=round(time.monotonic() - t0, 2))

@@ -1,11 +1,19 @@
 """Privacy rules for the ACP proxy. acp_proxy.py moves bytes; this module decides what crosses.
 
-Step 2 (seal off the real repo), see notes/air-integration-checklist.md:
+See notes/air-integration-checklist.md.
+
+Step 2, AIR → AGENT (seal off the real repo):
   * session/new and session/load: build the sanitized shadow copy, point the agent at it
-  * every AIR→AGENT string: real repo path → shadow path, so the agent never learns where the real repo is
+  * every string: real repo path → shadow path, so the agent never learns where the real repo is
   * drop Air's mcpServers (jetbrains_air_ide reads the real project, bypassing the proxy)
   * permission requests for paths outside the shadow copy: reject them ourselves
   * block allow-all (config option and slash commands): with it Copilot reads anywhere without asking
+
+Step 3, AGENT → AIR (restore):
+  * every string: shadow path → real path, <SECRET_N> → real value, using the session's own mapping
+  * streamed text (agent_message_chunk, agent_thought_chunk) arrives in 1–15 character pieces, so a
+    placeholder or path can be split; a trailing piece that could still become one is held back and sent
+    with the next chunk, or before the next other message of that session
 """
 
 from __future__ import annotations
@@ -25,6 +33,12 @@ AIR, AGENT = "air", "agent"
 BLOCKED_COMMANDS = {"allow-all", "yolo", "permissions"}
 PERMIT_ALLOW_ALL = os.environ.get("MPG_PERMIT_ALLOW_ALL") == "1"
 
+STREAMED = {"agent_message_chunk", "agent_thought_chunk"}
+# JSON-RPC plumbing and opaque ids: never rewritten.
+SKIP_KEYS = {"jsonrpc", "method", "id", "sessionId", "toolCallId"}
+# A string that could still grow into a placeholder: "<", "<SEC", "<SECRET_", "<SECRET_12", ...
+PLACEHOLDER_PREFIX = re.compile(r"<(?:S(?:E(?:C(?:R(?:E(?:T(?:_\d*)?)?)?)?)?)?)?\Z")
+
 
 @dataclass
 class Out:
@@ -37,37 +51,53 @@ def log_err(msg: str) -> None:
     print(f"[gateway-acp] {msg}", file=sys.stderr, flush=True)
 
 
-def walk_strings(obj, fn):
-    """Apply fn to every string value in a JSON structure, in place where possible."""
+def walk_strings(obj, fn, skip=frozenset()):
+    """Apply fn to every string value in a JSON structure (in place), except values under keys in skip."""
     if isinstance(obj, str):
         return fn(obj)
     if isinstance(obj, list):
         for i, v in enumerate(obj):
-            obj[i] = walk_strings(v, fn)
+            obj[i] = walk_strings(v, fn, skip)
     elif isinstance(obj, dict):
         for k, v in obj.items():
-            obj[k] = walk_strings(v, fn)
+            if k not in skip:
+                obj[k] = walk_strings(v, fn, skip)
     return obj
+
+
+def split_hold(text: str, needles: list[str]) -> tuple[str, str]:
+    """Split text into (safe to emit, held back): the held part is the longest suffix that is the start of
+    a placeholder or of one of the needles (shadow paths)."""
+    longest = max([len(n) for n in needles] + [20])
+    for k in range(min(len(text), longest), 0, -1):
+        suffix = text[-k:]
+        if PLACEHOLDER_PREFIX.match(suffix) or any(n.startswith(suffix) for n in needles):
+            return text[:-k], suffix
+    return text, ""
 
 
 def error_reply(req: dict, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": -32000, "message": f"Co-Co Mellum: {message}"}}
 
 
+def chunk(session_id: str, kind: str, text: str) -> dict:
+    return {"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": session_id, "update": {"sessionUpdate": kind, "content": {"type": "text", "text": text}}}}
+
+
 def notice(session_id: str, text: str) -> dict:
     """A line in Air's chat from the gateway itself."""
-    return {"jsonrpc": "2.0", "method": "session/update", "params": {
-        "sessionId": session_id,
-        "update": {"sessionUpdate": "agent_message_chunk",
-                   "content": {"type": "text", "text": f"\n\n> **Co-Co Mellum:** {text}\n\n"}}}}
+    return chunk(session_id, "agent_message_chunk", f"\n\n> **Co-Co Mellum:** {text}\n\n")
 
 
 class Gateway:
     def __init__(self, note=lambda text: None):
-        self.note = note                         # writes to the traffic log
-        self.workspaces: dict[str, Workspace] = {}  # realpath → workspace
-        self.sessions: dict[str, Workspace] = {}    # sessionId → workspace
+        self.note = note                             # writes to the traffic log
+        self.workspaces: dict[str, Workspace] = {}   # realpath → workspace
+        self.sessions: dict[str, Workspace] = {}     # sessionId → workspace
         self.pending_new: dict = {}                  # session/new request id → workspace
+        self.req_session: dict = {}                  # Air request id → sessionId, to place the agent's answer
+        self.held: dict[str, tuple[str, str]] = {}   # sessionId → (chunk kind, held-back text)
         self.extra_roots: set[str] = set()           # Air's _meta.additionalRoots (JetBrains skill dirs)
         self._path_re = None
         self._lock = asyncio.Lock()
@@ -105,6 +135,15 @@ class Gateway:
         rx, pairs = self._path_re
         return rx.sub(lambda m: pairs[m.group(0)], s)
 
+    def _restore_any(self, s: str) -> str:
+        """Restore for a message we can't tie to a session: paths for every workspace, placeholders only
+        when there is a single workspace (numbers are per workspace, so otherwise they are ambiguous)."""
+        for ws in self.workspaces.values():
+            s = ws.restore_paths(s)
+        if len(self.workspaces) == 1:
+            s = next(iter(self.workspaces.values())).restore(s)
+        return s
+
     def _inside_allowed(self, path: str, ws: Workspace | None) -> bool:
         if not os.path.isabs(path):
             if ws is None:
@@ -113,6 +152,13 @@ class Gateway:
         path = os.path.normpath(path)
         roots = [str(w.shadow) for w in self.workspaces.values()] + list(self.extra_roots)
         return any(path == r or path.startswith(r.rstrip("/") + "/") for r in roots)
+
+    def _flush(self, sid) -> list[Out]:
+        if sid not in self.held:
+            return []
+        kind, text = self.held.pop(sid)
+        ws = self.sessions.get(sid)
+        return [Out(AIR, chunk(sid, kind, ws.restore(text) if ws else self._restore_any(text)), True)]
 
     # ── AIR → AGENT ────────────────────────────────────────────────────────────────────────────────
 
@@ -153,6 +199,9 @@ class Gateway:
                 return [Out(AIR, error_reply(msg, f"/{cmd} is disabled: it switches off the permission prompts "
                                                   "that keep the agent inside the sanitized workspace."), True)]
 
+        if method and "id" in msg and isinstance(params.get("sessionId"), str):
+            self.req_session[msg["id"]] = params["sessionId"]
+
         walk_strings(msg, self.to_shadow)
         return [Out(AGENT, msg)]
 
@@ -161,16 +210,40 @@ class Gateway:
     async def from_agent(self, msg: dict) -> list[Out]:
         method, params = msg.get("method"), msg.get("params") or {}
 
-        if "result" in msg and msg.get("id") in self.pending_new:
-            ws = self.pending_new.pop(msg["id"])
-            sid = (msg.get("result") or {}).get("sessionId")
-            if sid:
-                self.sessions[sid] = ws
-        elif "error" in msg:
-            self.pending_new.pop(msg.get("id"), None)
+        if method:
+            sid = params.get("sessionId")
+        else:  # a response: to an Air request (find its session) or to a session/new
+            sid = self.req_session.pop(msg.get("id"), None)
+            new_ws = self.pending_new.pop(msg.get("id"), None)
+            if new_ws and isinstance(msg.get("result"), dict) and msg["result"].get("sessionId"):
+                sid = msg["result"]["sessionId"]
+                self.sessions[sid] = new_ws
+        ws = self.sessions.get(sid) if isinstance(sid, str) else None
+        restore = ws.restore if ws else self._restore_any
+
+        if method == "session/update":
+            upd = params.get("update") or {}
+            kind, content = upd.get("sessionUpdate"), upd.get("content")
+            if kind in STREAMED and ws and isinstance(content, dict) and isinstance(content.get("text"), str):
+                out = []
+                held_kind, held = self.held.pop(sid, (kind, ""))
+                if held_kind != kind:  # thought ended, message starts (or back): release the old piece
+                    self.held[sid] = (held_kind, held)
+                    out, held = self._flush(sid), ""
+                emit, hold = split_hold(held + content["text"], [str(ws.shadow), ws.shadow_rel])
+                if hold:
+                    self.held[sid] = (kind, hold)
+                if emit:
+                    content["text"] = restore(emit)
+                    out.append(Out(AIR, msg))
+                return out
+            if kind == "available_commands_update" and not PERMIT_ALLOW_ALL:
+                upd["availableCommands"] = [c for c in upd.get("availableCommands") or []
+                                            if c.get("name") not in BLOCKED_COMMANDS]
+
+        out = self._flush(sid) if isinstance(sid, str) else []  # keep order: held text goes first
 
         if method == "session/request_permission":
-            ws = self.sessions.get(params.get("sessionId"))
             tc = params.get("toolCall") or {}
             raw = tc.get("rawInput") if isinstance(tc.get("rawInput"), dict) else {}
             paths = [loc.get("path") for loc in tc.get("locations") or [] if isinstance(loc, dict)]
@@ -184,18 +257,12 @@ class Gateway:
                 outcome = ({"outcome": "selected", "optionId": reject["optionId"]} if reject
                            else {"outcome": "cancelled"})
                 self.note(f"rejected access outside the shadow: {outside}")
-                reply = {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"outcome": outcome}}
-                out = [Out(AGENT, reply, True)]
-                if params.get("sessionId"):
-                    out.append(Out(AIR, notice(params["sessionId"],
-                                               f"blocked the agent from accessing `{', '.join(outside)}` "
-                                               "(outside the sanitized workspace)."), True))
+                out.append(Out(AGENT, {"jsonrpc": "2.0", "id": msg.get("id"), "result": {"outcome": outcome}}, True))
+                if sid:
+                    out.append(Out(AIR, notice(sid, f"blocked the agent from accessing `{', '.join(outside)}` "
+                                                    "(outside the sanitized workspace)."), True))
                 return out
 
-        if method == "session/update" and not PERMIT_ALLOW_ALL:
-            upd = params.get("update") or {}
-            if upd.get("sessionUpdate") == "available_commands_update":
-                upd["availableCommands"] = [c for c in upd.get("availableCommands") or []
-                                            if c.get("name") not in BLOCKED_COMMANDS]
-
-        return [Out(AIR, msg)]
+        walk_strings(msg, restore, SKIP_KEYS)
+        out.append(Out(AIR, msg))
+        return out
