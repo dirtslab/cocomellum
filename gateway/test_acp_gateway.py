@@ -254,5 +254,49 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(texts(outs), "")
 
 
+class SandboxTest(unittest.TestCase):
+    """The agent's bwrap view: shadow copies and its own dir, never the mapping files, logs or $HOME."""
+
+    def setUp(self):
+        import sandbox
+        self.sandbox = sandbox
+        self.cache = Path(_TMP.name) / "sbcache"
+        self.bin = Path(_TMP.name) / "bin" / "copilot"
+        self.bin.parent.mkdir(exist_ok=True)
+        self.bin.write_text("#!/bin/sh\n")
+        self.bin.chmod(0o755)
+
+    def wrap(self, env):
+        from unittest import mock
+        real_which = self.sandbox.shutil.which
+        with mock.patch.object(self.sandbox.shutil, "which",
+                               lambda c: "/usr/bin/bwrap" if c == "bwrap" else real_which(c)):
+            return self.sandbox.wrap([str(self.bin), "--acp"], self.cache, env)
+
+    def test_refuses_without_bwrap(self):
+        from unittest import mock
+        with mock.patch.object(self.sandbox.shutil, "which", lambda c: None):
+            with self.assertRaises(self.sandbox.SandboxError):
+                self.sandbox.wrap([str(self.bin)], self.cache, {})
+
+    def test_view_contains_only_shadow_and_agent_dirs(self):
+        argv, env, _ = self.wrap({"GH_TOKEN": "tok123"})
+        binds = [argv[i + 1] for i, a in enumerate(argv) if a in ("--bind", "--bind-try")]
+        self.assertEqual(sorted(binds), sorted([str(self.cache / "shadow"), str(self.cache / "agent")]))
+        self.assertIn(str(Path.home()), [argv[i + 1] for i, a in enumerate(argv) if a == "--tmpfs"])
+        joined = " ".join(argv)
+        self.assertNotIn(str(self.cache / "maps"), joined)
+        self.assertNotIn(str(self.cache / "logs"), joined)
+        self.assertNotIn("tok123", joined)
+
+    def test_copilot_token_and_home(self):
+        argv, env, _ = self.wrap({"GH_TOKEN": "tok123", "GITHUB_TOKEN": "other"})
+        self.assertEqual(env["COPILOT_GITHUB_TOKEN"], "tok123")
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertNotIn("GITHUB_TOKEN", env)
+        self.assertEqual(env["COPILOT_HOME"], str(self.cache / "agent/home"))
+        self.assertIn("--secret-env-vars=COPILOT_GITHUB_TOKEN,GH_TOKEN,GITHUB_TOKEN", argv)
+
+
 if __name__ == "__main__":
     unittest.main()

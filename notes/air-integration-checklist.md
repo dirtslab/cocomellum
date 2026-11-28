@@ -21,19 +21,16 @@ mkdir -p ~/.local/bin
 ln -sf ~/.cache/JetBrains/IntelliJIdea2026.3/acp-agents/github-copilot/1.575.0/node_modules/@github/copilot-linux-x64/copilot ~/.local/bin/copilot-acp
 ```
 
-Register the gateway in `~/.jetbrains/acp.json`: copy [`air/acp.json`](../air/acp.json) there, or merge its
-entry into an existing file, then restart the IDE. Adjust the two absolute paths to your checkout and home dir.
+Register the gateway in `~/.jetbrains/acp.json`, then restart the IDE:
 
-```json
-{
-  "agent_servers": {
-    "Co-Co Mellum": {
-      "command": "/home/dirt/Documents/code/hackatum/cocomellum/bin/gateway-acp",
-      "args": ["--downstream", "/home/dirt/.local/bin/copilot-acp", "--acp", "--stdio"]
-    }
-  }
-}
+```bash
+bin/install-air            # or: bin/install-air "Other Name"
 ```
+
+It merges one entry pointing at this checkout's `bin/gateway-acp` (absolute path, Air needs one) and keeps
+other agents and any `env`/`args` on the entry. [`air/acp.json`](../air/acp.json) shows the shape for doing it
+by hand. Without `--downstream`, `gateway-acp` runs `copilot-acp --acp --stdio`, found via `$COPILOT_ACP`,
+`PATH`, then `~/.local/bin`; pass `--downstream CMD ...` in `args` to use another agent.
 
 Never put `MELLUM_KEY` into the committed file. If the gateway needs it, add an `"env"` block only in your
 local `~/.jetbrains/acp.json`.
@@ -44,15 +41,21 @@ Traffic logs: `~/.cache/mpg/logs/acp-*.jsonl` (mode 0600, they hold real unsanit
 newest one: `python3 gateway/acp_log_summary.py`.
 
 Code: `gateway/acp_proxy.py` (transport, `--transparent` = step 1 behaviour), `gateway/acp_gateway.py` (privacy
-rules), `gateway/shadow.py` (shadow copy). Test without the IDE:
+rules), `gateway/shadow.py` (shadow copy, sync), `gateway/sandbox.py` (bwrap around the agent). Test without the
+IDE:
 
 ```bash
 python3 gateway/acp_smoke.py --cwd REPO --prompt "Run exactly this shell command: cat .env" \
-  -- bin/gateway-acp --downstream ~/.local/bin/copilot-acp --acp --stdio
+  -- bin/gateway-acp
 ```
 
+Requirements: `bwrap` (bubblewrap) and a GitHub login for Copilot, either `gh auth login` or
+`COPILOT_GITHUB_TOKEN` in the `env` of your local `~/.jetbrains/acp.json`. The sandboxed Copilot does not use
+Copilot's own keyring login.
+
 Env vars: `MPG_CACHE` (default `~/.cache/mpg`), `MPG_DETECTOR` (a `starter/detectors.py` key, default `regex`),
-`MPG_PERMIT_ALLOW_ALL=1` (lift the allow-all block), `MPG_ACP_LOG` (log path).
+`MPG_PERMIT_ALLOW_ALL=1` (lift the allow-all block), `MPG_ACP_LOG` (log path), `MPG_SANDBOX=0` (no sandbox),
+`MPG_SANDBOX_RO`/`MPG_SANDBOX_RW` (extra paths for the sandbox), `COPILOT_GITHUB_TOKEN`.
 
 ## Overview
 
@@ -144,40 +147,48 @@ One turn ("change the createError error text") produced: `initialize`, `session/
 `jetbrains_air_ide` tools are available to it. ✅ All three verified live with Copilot CLI 1.0.117; no real
 secret appeared anywhere in the traffic log.
 
-### ⚠️ Open security hole: relative paths (found 2026-11-28, fix proposed)
+### Security hole: relative paths (found and fixed 2026-11-28) ✅
 
-Copilot's own path check, which the gateway relies on, **misses relative paths**: `cat ../../maps/*.json` ran with
-no permission request, in default mode as well as with `--allow-all-tools`, and returned mapping contents (the
-real values) to the agent. The mapping files sit two levels above the shadow dir. Absolute paths (`/etc/hostname`,
-`~`, `/home/dirt/...`) are still flagged, in both modes.
+The hole: Copilot's own path check, which the gateway relied on, **misses relative paths**. `cat ../../maps/*.json`
+ran with no permission request, in default mode as well as with `--allow-all-tools`, and returned mapping
+contents (the real values) to the agent. The mapping files sit two levels above the shadow dir. Absolute paths
+(`/etc/hostname`, `~`, `$HOME`, `/home/dirt/...`) are still flagged, in both modes.
 
-Proposed fix, tested with a throwaway wrapper: run the downstream agent under **bubblewrap** (`bwrap`, installed)
-with a filesystem view of only:
-- system dirs (`/usr`, `/etc`, read-only)
-- Copilot's binary (read-only)
-- `~/.copilot`, `~/.cache/copilot`, `~/.config/github-copilot`
-- `~/.cache/mpg/shadow`
+The fix (`gateway/sandbox.py`, on by default): the downstream agent runs under **bubblewrap** (`bwrap`) and sees
+only:
+- `/usr`, `/etc` (read-only, plus `/bin`, `/lib`, … links)
+- its own binary directory (read-only)
+- `$MPG_CACHE/shadow` (the sanitized copies) and `$MPG_CACHE/agent` (its own home and cache)
 
-`$HOME` is otherwise an empty tmpfs; the network stays on (Copilot needs it). Results:
-- `../../maps` doesn't exist inside the sandbox; parent dirs only show shadow copies.
-- An edit still syncs with the real secret kept.
-- No real secret reached the agent, even with `--allow-all-tools`.
+Everything else is hidden: `$HOME`, `/tmp` and `/run` are empty tmpfs, so mapping files, traffic logs, real repos
+and keyrings don't exist for it. The network stays on (Copilot needs it).
 
-Login: Copilot keeps its token in the desktop keyring (D-Bus), which must not be exposed in the sandbox (it would
-expose the whole keyring). Instead pass `COPILOT_GITHUB_TOKEN` plus `--secret-env-vars COPILOT_GITHUB_TOKEN`
-(Copilot removes it from its shells; verified: the token never appeared on the agent side or in the logs).
-Tested with `gh auth token`; for real use, prefer a fine-grained token with only the "Copilot Requests" permission,
-set in the local `~/.jetbrains/acp.json` `env`.
+- **Copilot gets its own state dir:** `COPILOT_HOME`/`COPILOT_CACHE_HOME` → `$MPG_CACHE/agent/`. Not `~/.copilot`,
+  which holds transcripts of earlier direct sessions with real values, and not `~/.config/github-copilot` (IDE
+  tokens).
+- **Login without the keyring:** Copilot normally keeps its token in the desktop keyring (D-Bus), which must not be
+  reachable (it would expose the whole keyring). The gateway passes `COPILOT_GITHUB_TOKEN` (from the env, else
+  `gh auth token`) with `--secret-env-vars`, so Copilot strips it from every shell it runs.
+- **Fail closed:** without `bwrap` the gateway refuses to start. `MPG_SANDBOX=0` runs unsandboxed (e.g. macOS),
+  with a warning. `MPG_SANDBOX_RO`/`MPG_SANDBOX_RW` add paths for other agents.
 
-- [ ] Add the sandbox to the gateway (Linux; macOS would need another mechanism).
-- [ ] With the sandbox in place, decide whether to allow `--allow-all-tools` (no click per edit/command). Caveat:
-      deletions sync, so an unchecked `rm -rf src/` in the shadow deletes `src/` in the real repo at turn end.
+Verified live (Copilot CLI 1.0.117, through `bin/gateway-acp`, token from `gh`):
+- `cat ../../maps/*.json` → "No such file or directory"; the cache dir inside contains only `agent` and `shadow`.
+- `env | grep -c GITHUB` → `0`, and the token is in no log.
+- A normal edit still syncs with the real secret kept.
+- 3 offline tests (`SandboxTest`).
+
+- [ ] For real use, set a fine-grained token with only the "Copilot Requests" permission as `COPILOT_GITHUB_TOKEN`
+      in the local `~/.jetbrains/acp.json` `env`, instead of the broad `gh` token (scopes `repo`, `gist`, …).
+- [ ] Decide whether to allow `--allow-all-tools` now that reads are contained (no click per edit/command).
+      Caveat: deletions sync, so an unchecked `rm -rf src/` in the shadow deletes `src/` in the real repo at turn
+      end. Option: refuse to sync a turn that deletes more than a few files.
 
 ### Findings from step 2
 
 - **Copilot checks absolute paths inside shell commands too**: `cat /etc/hostname` triggers the same "Access
   paths outside trusted directories" request as its file viewer, so the gateway's reject covers both. It does
-  **not** check relative paths (see the hole above).
+  **not** check relative paths; the sandbox covers those (see above).
 - **A rejected tool call ends Copilot's turn** ("Operation cancelled by user", `stopReason: end_turn`), even if the
   prompt had more steps. Keep demo prompts to one thing per turn.
 - **Copilot runs `env` on its own** when asked about ".env" files; the process environment is a leak channel

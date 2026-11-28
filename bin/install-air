@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""Register this checkout's gateway as an ACP agent in JetBrains Air (~/.jetbrains/acp.json).
+
+Usage: bin/install-air ["Agent Name"]   (default "Co-Co Mellum"; restart the IDE afterwards)
+
+Merges one entry and points it at this checkout's bin/gateway-acp. Other agents, and any "args"/"env"
+already on this entry (e.g. MELLUM_KEY), are kept.
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+name = sys.argv[1] if len(sys.argv) > 1 else "Co-Co Mellum"
+launcher = Path(__file__).resolve().parent / "gateway-acp"
+cfg_path = Path.home() / ".jetbrains" / "acp.json"
+
+cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+cfg.setdefault("agent_servers", {}).setdefault(name, {})["command"] = str(launcher)
+
+cfg_path.parent.mkdir(parents=True, exist_ok=True)
+# 0600 on creation: the file may later hold MELLUM_KEY in an "env" block.
+fd = os.open(cfg_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+    f.write("\n")
+print(f'{cfg_path}: "{name}" -> {launcher}')

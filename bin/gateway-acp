@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 # ACP entry point for JetBrains Air (~/.jetbrains/acp.json). stdout is the ACP stream: print nothing here.
+# Without --downstream, runs `copilot-acp --acp --stdio`, found via $COPILOT_ACP, PATH, then ~/.local/bin.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-exec python3 "$ROOT/gateway/acp_proxy.py" "$@"
+args=("$@")
+if [[ " $* " != *" --downstream "* ]]; then
+  agent="${COPILOT_ACP:-$(command -v copilot-acp || echo "$HOME/.local/bin/copilot-acp")}"
+  args+=(--downstream "$agent" --acp --stdio)
+fi
+exec python3 "$ROOT/gateway/acp_proxy.py" "${args[@]}"

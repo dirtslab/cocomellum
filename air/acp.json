@@ -1,8 +1,7 @@
 {
   "agent_servers": {
     "Co-Co Mellum": {
-      "command": "/home/dirt/Documents/code/hackatum/cocomellum/bin/gateway-acp",
-      "args": ["--downstream", "/home/dirt/.local/bin/copilot-acp", "--acp", "--stdio"]
+      "command": "/path/to/cocomellum/bin/gateway-acp"
     }
   }
 }

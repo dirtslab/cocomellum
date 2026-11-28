@@ -31,7 +31,9 @@ import threading
 import time
 from pathlib import Path
 
+import sandbox
 from acp_gateway import AGENT, AIR, Gateway, Out, log_err
+from shadow import CACHE
 
 AIR_TO_AGENT = "AIR→AGENT"
 AGENT_TO_AIR = "AGENT→AIR"
@@ -133,8 +135,24 @@ SCRUBBED_ENV_PREFIXES = ("MELLUM_", "MPG_", "GATEWAY_")
 
 async def run(downstream: list[str], log: TrafficLog, transparent: bool) -> int:
     env = {k: v for k, v in os.environ.items() if not k.startswith(SCRUBBED_ENV_PREFIXES)}
+    argv = downstream
+    if not transparent:
+        if sandbox.enabled():
+            try:
+                argv, env, notes = sandbox.wrap(downstream, CACHE, env)
+            except sandbox.SandboxError as e:
+                log_err(f"refusing to start: {e}")
+                log.note(f"refusing to start: {e}")
+                return 1
+            log.note(f"sandbox: {' '.join(argv)}")  # the command only; env (token) is never logged
+            for n in notes:
+                log.note(f"sandbox: {n}")
+            log_err("agent sandboxed with bwrap")
+        else:
+            log.note("sandbox OFF (MPG_SANDBOX=0): the agent can read files outside the shadow copy via relative paths")
+            log_err("WARNING: sandbox off (MPG_SANDBOX=0)")
     proc = await asyncio.create_subprocess_exec(
-        *downstream,
+        *argv,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=None,  # inherit: the agent's stderr ends up wherever Air puts ours
