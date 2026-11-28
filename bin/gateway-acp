@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# ACP entry point for JetBrains Air (~/.jetbrains/acp.json). stdout is the ACP stream: print nothing here.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+exec python3 "$ROOT/gateway/acp_proxy.py" "$@"
