@@ -86,6 +86,19 @@ class SecretHighlightTest : BasePlatformTestCase() {
         assertTrue(fake.calls.contains("scan app.yaml") || fake.calls.any { it.startsWith("scan ") && it.endsWith("app.yaml") })
     }
 
+    fun testHighlightAlwaysHasVisibleColors() {
+        // Whatever the color scheme (ours registered or not), the exact range gets a box and a background.
+        myFixture.configureByText("app.yaml", "password: hunter2xyz\n")
+        scan()
+        val scheme = com.intellij.openapi.editor.colors.EditorColorsManager.getInstance().globalScheme
+        val attrs = service.highlighters(myFixture.editor.document).single().getTextAttributes(scheme)
+        assertNotNull(attrs)
+        assertNotNull(attrs!!.backgroundColor)
+        assertTrue(attrs.effectType in setOf(com.intellij.openapi.editor.markup.EffectType.ROUNDED_BOX,
+                                             com.intellij.openapi.editor.markup.EffectType.BOXED))
+        assertNotNull(attrs.effectColor)
+    }
+
     fun testAstralCharactersBeforeASpan() {
         // UTF-16 offsets: each emoji is two code units, as the bridge reports them.
         myFixture.configureByText("notes.txt", "😀🚀 token=hunter2xyz 🔑 AKIAEXAMPLEEXAMPLE00")

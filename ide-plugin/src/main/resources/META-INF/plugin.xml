@@ -25,6 +25,12 @@
         <colorSettingsPage implementation="dev.cocomellum.plugin.highlight.SecretColorSettingsPage"/>
         <additionalTextAttributes scheme="Default" file="colorSchemes/CocoMellumDefault.xml"/>
         <additionalTextAttributes scheme="Darcula" file="colorSchemes/CocoMellumDarcula.xml"/>
+        <!-- 2025+ bundled schemes are separate schemes, not children of Default/Darcula: register each one. -->
+        <additionalTextAttributes scheme="Light" file="colorSchemes/CocoMellumDefault.xml"/>
+        <additionalTextAttributes scheme="Classic Light" file="colorSchemes/CocoMellumDefault.xml"/>
+        <additionalTextAttributes scheme="Dark" file="colorSchemes/CocoMellumDarcula.xml"/>
+        <additionalTextAttributes scheme="Islands Dark" file="colorSchemes/CocoMellumDarcula.xml"/>
+        <additionalTextAttributes scheme="Darcula Contrast" file="colorSchemes/CocoMellumDarcula.xml"/>
         <editorFactoryMouseListener implementation="dev.cocomellum.plugin.highlight.PopupOffsetRecorder"/>
         <notificationGroup id="Co-Co Mellum" displayType="BALLOON"/>
         <toolWindow id="Co-Co Mellum" anchor="right" secondary="false" icon="/icons/toolWindow.svg"

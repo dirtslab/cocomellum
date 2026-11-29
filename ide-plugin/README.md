@@ -33,9 +33,11 @@ because with the `mellum` detector that would use up the team's shared Mellum2 q
 | **Purple** rounded box, purple error-stripe mark | `user` | you marked this value as secret |
 
 Every highlighted line has a lock icon in the gutter. The tooltip says why the value is masked, for example
-*"Secret — Co-Co Mellum masks this before it reaches the model. Right-click → Not a Secret"*. The light (Default)
-and dark (Darcula) schemes have their own defaults, and you can change both colors in *Settings → Editor → Color
-Scheme → Co-Co Mellum*.
+*"Secret — Co-Co Mellum masks this before it reaches the model. Right-click → Not a Secret"*. The box and
+background cover exactly the masked value, not the whole line. Light and dark defaults are registered for every
+bundled scheme (Default, Light, Classic Light, Darcula, Dark, Islands Dark, Darcula Contrast). With any other scheme
+the plugin falls back to the same colors, picked by the editor background, so the box is never invisible. You can
+change both colors in *Settings → Editor → Color Scheme → Co-Co Mellum*.
 
 Highlights belong to the document, not to an editor tab. Split views show them, and they come back when you
 reopen a file (as long as its text hasn't changed). Typing inside a highlight removes it, because the value it

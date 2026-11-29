@@ -8,7 +8,9 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.event.DocumentEvent
+import com.intellij.openapi.editor.colors.EditorColorsManager
 import com.intellij.openapi.editor.event.DocumentListener
+import com.intellij.openapi.editor.ex.RangeHighlighterEx
 import com.intellij.openapi.editor.impl.DocumentMarkupModel
 import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.editor.markup.HighlighterTargetArea
@@ -16,6 +18,7 @@ import com.intellij.openapi.editor.markup.MarkupModel
 import com.intellij.openapi.editor.markup.RangeHighlighter
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
+import com.intellij.ui.ColorUtil
 import com.intellij.openapi.vfs.VirtualFile
 import dev.cocomellum.plugin.bridge.Span
 import java.util.concurrent.ConcurrentHashMap
@@ -106,7 +109,13 @@ class SecretHighlightService(private val project: Project) : Disposable {
     }
 
     private fun add(markup: MarkupModel, document: Document, start: Int, end: Int, info: SecretInfo, linesWithIcon: MutableSet<Int>) {
-        val h = markup.addRangeHighlighter(SecretColors.forSource(info.source), start, end, HighlighterLayer.WARNING + 1, HighlighterTargetArea.EXACT_RANGE)
+        val key = SecretColors.forSource(info.source)
+        val h = markup.addRangeHighlighter(key, start, end, HighlighterLayer.WARNING + 1, HighlighterTargetArea.EXACT_RANGE)
+        val scheme = EditorColorsManager.getInstance().globalScheme
+        val fromScheme = scheme.getAttributes(key)
+        if (fromScheme == null || fromScheme.isEmpty) {
+            (h as? RangeHighlighterEx)?.setTextAttributes(SecretColors.fallback(info.source, ColorUtil.isDark(scheme.defaultBackground)))
+        }
         h.putUserData(SecretInfo.KEY, info)
         h.errorStripeTooltip = info.tooltip
         h.isGreedyToLeft = false

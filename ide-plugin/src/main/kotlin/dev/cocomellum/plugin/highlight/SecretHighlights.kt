@@ -1,10 +1,14 @@
 package dev.cocomellum.plugin.highlight
 
 import com.intellij.openapi.editor.colors.TextAttributesKey
+import com.intellij.openapi.editor.markup.EffectType
+import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.editor.markup.GutterIconRenderer
 import com.intellij.openapi.util.IconLoader
 import com.intellij.openapi.util.Key
 import dev.cocomellum.plugin.bridge.SpanSource
+import java.awt.Color
+import java.awt.Font
 import javax.swing.Icon
 
 object SecretColors {
@@ -15,6 +19,22 @@ object SecretColors {
     val USER_SECRET: TextAttributesKey = TextAttributesKey.createTextAttributesKey("COCOMELLUM_USER_SECRET")
 
     fun forSource(source: SpanSource): TextAttributesKey = if (source == SpanSource.USER) USER_SECRET else SECRET
+
+    /**
+     * Used when the editor's color scheme has no attributes for our keys (a third-party or custom scheme we
+     * didn't register colors for), so the box around the secret is never invisible. Same colors as the bundled
+     * scheme files.
+     */
+    fun fallback(source: SpanSource, dark: Boolean): TextAttributes {
+        val (background, effect) = when {
+            source == SpanSource.USER && dark -> 0x3E3560 to 0x9C84E0
+            source == SpanSource.USER -> 0xECE6FB to 0x7B5CD6
+            dark -> 0x582D2D to 0xD25252
+            else -> 0xFCE4E4 to 0xD9534F
+        }
+        return TextAttributes(null, Color(background), Color(effect), EffectType.ROUNDED_BOX, Font.PLAIN)
+            .apply { errorStripeColor = Color(effect) }
+    }
 }
 
 object CocoIcons {
