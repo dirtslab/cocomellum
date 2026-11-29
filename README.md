@@ -1,5 +1,9 @@
 # Co-Co Mellum
 
+### 2nd Place JetBrains Project In HackaTUM
+
+### Thank you so much to the team from JetBrains for the project and support!
+
 A privacy gateway that lets coding agents and cloud LLMs work on your code without seeing your secrets.
 It finds passwords, API keys, tokens, private keys, internal hosts and IPs, and personal data, swaps
 each one for a placeholder like `<SECRET_1>`, and puts the real values back into whatever comes back,
