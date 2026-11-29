@@ -1,6 +1,7 @@
 package dev.cocomellum.plugin.settings
 
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.options.BoundConfigurable
 import com.intellij.openapi.ui.DialogPanel
@@ -15,16 +16,20 @@ import dev.cocomellum.plugin.bridge.ScannerProvider
 class CocoConfigurable : BoundConfigurable("Co-Co Mellum") {
     private val settings get() = CocoSettings.getInstance().state
     private lateinit var keyField: JBPasswordField
+
+    /** The stored key, once read. The field stays disabled (and the key unmodified) until then. */
     private var keyLoaded: String? = null
 
+    private var keyReady = false
+
     override fun createPanel(): DialogPanel {
-        keyLoaded = MellumKey.get()
+        loadKey()
         return panel {
             group("Bridge") {
                 row("Python:") {
                     textField()
                         .bindText({ settings.pythonPath ?: "" }, { settings.pythonPath = it.trim() })
-                        .comment("Interpreter that runs gateway/ide_bridge.py (Python 3.10+, stdlib only).")
+                        .comment("Interpreter that runs gateway/ide_bridge.py (Python 3.9+, stdlib only).")
                         .align(AlignX.FILL)
                 }
                 row("Co-Co Mellum checkout:") {
@@ -54,7 +59,7 @@ class CocoConfigurable : BoundConfigurable("Co-Co Mellum") {
                         .comment("Only for the mellum detector. Stored in the IDE password safe and passed to the bridge as MELLUM_KEY.")
                         .align(AlignX.FILL)
                         .component
-                    keyField.text = keyLoaded ?: ""
+                    keyField.isEnabled = false
                 }
                 row("Scan timeout (s):") {
                     spinner(1..3600).bindIntValue({ settings.scanTimeoutSeconds }, { settings.scanTimeoutSeconds = it })
@@ -63,18 +68,34 @@ class CocoConfigurable : BoundConfigurable("Co-Co Mellum") {
         }
     }
 
-    override fun isModified(): Boolean = super.isModified() || currentKey() != (keyLoaded ?: "")
+    /** Reads the key off the EDT (the password safe may block or prompt) and fills the field when it arrives. */
+    private fun loadKey() {
+        val app = ApplicationManager.getApplication()
+        app.executeOnPooledThread {
+            val key = MellumKey.get()
+            app.invokeLater({
+                keyLoaded = key
+                keyReady = true
+                if (::keyField.isInitialized) {
+                    keyField.text = key ?: ""
+                    keyField.isEnabled = true
+                }
+            }, ModalityState.any())
+        }
+    }
+
+    override fun isModified(): Boolean = super.isModified() || keyChanged()
 
     override fun reset() {
         super.reset()
-        if (::keyField.isInitialized) keyField.text = keyLoaded ?: ""
+        if (keyReady && ::keyField.isInitialized) keyField.text = keyLoaded ?: ""
     }
 
     override fun apply() {
         super.apply()
+        val keyChanged = keyChanged()
         val key = currentKey()
-        val keyChanged = key != (keyLoaded ?: "")
-        keyLoaded = key.ifEmpty { null }
+        if (keyChanged) keyLoaded = key.ifEmpty { null }
         // Off the EDT: the password safe and stopping the process may block. Restart after the key is stored,
         // so the next bridge sees it.
         ApplicationManager.getApplication().executeOnPooledThread {
@@ -82,6 +103,8 @@ class CocoConfigurable : BoundConfigurable("Co-Co Mellum") {
             ScannerProvider.getInstance().restartBridge()
         }
     }
+
+    private fun keyChanged(): Boolean = keyReady && currentKey() != (keyLoaded ?: "")
 
     private fun currentKey(): String = if (::keyField.isInitialized) String(keyField.password) else keyLoaded ?: ""
 }

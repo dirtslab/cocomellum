@@ -3,8 +3,8 @@
 The Co-Co Mellum gateways (`gateway-acp`, `gateway-live`) mask secrets before the coding agent in JetBrains Air
 sends your code to a model. This plugin shows you, **in the editor**, exactly which values they mask, and lets
 you correct them on the spot. Right-click a false positive and choose *Not a Secret*, or select a value the
-detector missed and choose *Mark as Secret*. The next request the agent sends already follows your marks, with
-no restart.
+detector missed and choose *Mark as Secret*. The gateways follow your marks without a restart: `gateway-live`
+from the next request the agent sends, `gateway-acp` from the end of the current turn.
 
 The plugin doesn't reimplement detection. It runs the gateway's own detector and rules code through a small
 Python bridge, so the editor and the gateway always agree.
@@ -21,8 +21,9 @@ Design notes and checklist: [`../notes/ide-plugin.md`](../notes/ide-plugin.md).
 | **Scan for Secrets** | Project view right-click menu, on files and folders | the same for every file you selected, folders recursively. It skips `.git`, `.hg`, `.svn`, `node_modules`, `build`, `out`, `.gradle`, `.idea`, `.venv`, `venv`, `__pycache__`, binary files and files over 5 MB |
 | **Clear Secret Highlights** | *Tools → Co-Co Mellum*, editor right-click menu | removes every highlight in the project. Your marks stay |
 
-Scans run as cancellable background tasks with a progress bar. The plugin never scans on every keystroke,
-because with the `mellum` detector that would use up the team's shared Mellum2 quota.
+Scans run as cancellable background tasks with a progress bar. Cancelling a scan the bridge is working on
+restarts the bridge, so the detector stops (and stops spending Mellum2 quota). The plugin never scans on every
+keystroke, because with the `mellum` detector that would use up the team's shared Mellum2 quota.
 
 ### Highlight colors
 
@@ -54,8 +55,9 @@ stood for is gone; rescan to check the new text. Edits next to a highlight just 
 - **You can override anything.** *Not a Secret* works on every highlight from every source, including
   hard-coded token formats like AWS access keys or GitHub tokens. Nothing asks you to confirm.
 - *Not a Secret* also works on a plain single-line selection with no highlight on it. That covers a value a
-  gateway masks that the IDE doesn't show (see [Limits](#limits-and-troubleshooting)). If you right-click a
-  highlight, the highlight wins over the selection.
+  gateway masks that the IDE doesn't show (see [Limits](#limits-and-troubleshooting)). If you right-click inside
+  a highlight, or your selection overlaps it, the highlight wins. A selection that only touches a highlight (a
+  selection that ends where a highlight starts leaves the caret on its edge) acts on the selected text.
 - *Mark as Secret* is enabled only for a single-line selection of at least 4 characters that isn't blank and
   doesn't contain a gateway placeholder (`<SECRET_N>`). When it is disabled, the status bar says why.
 - The right-click menu acts on the highlight **under the mouse**, even when the caret is somewhere else.
@@ -76,8 +78,10 @@ else. The path of the rules file is shown at the bottom and can be copied.
 
 After each scan, a balloon in the **Co-Co Mellum** notification group sums up the result:
 *"app.yaml: 4 secrets (1 marked by you, 1 known from other files)"*, *"app.yaml: no secrets found"*, or
-*"12 files scanned: 5 secrets in 3 files"*. If something fails (Python not found, no Co-Co Mellum checkout, a
-detector error, a timeout), an error balloon says what went wrong and has an **Open settings** link.
+*"12 files scanned: 5 secrets in 3 files"*. A file that wasn't scanned (it changed during every attempt, or
+IntelliJ can't load it as text) is named as not scanned, never counted as "no secrets". If something fails
+(Python not found, no Co-Co Mellum checkout, a detector error, a timeout), an error balloon says what went wrong
+and has an **Open settings** link.
 
 ## Shared with the gateways
 
@@ -131,12 +135,17 @@ The plugin doesn't install or register the Air agent. Use `bin/install-air` for 
 
 - Started lazily the first time the plugin needs it: `<python> -u <checkout>/gateway/ide_bridge.py`. One process
   serves the whole IDE. That avoids Python startup on every scan and keeps the detector's caches warm.
-- Requests can come from any thread and are matched to answers by `id`. A writer thread writes them to the
-  process, never while holding the lock, so a large request stuck behind a slow detector can't block a timeout,
-  a settings change or IDE shutdown.
-- Timeouts: the scan timeout from the settings (default 300 s) for `scan`, 30 s for the other requests. A bridge
-  that times out is killed, and the next request starts a new one. A bridge that crashes is replaced the same way.
-  The bridge is killed when the IDE exits and restarted when you apply a settings change.
+- The first request to every new bridge is `hello`. If the bridge speaks another protocol version (a checkout
+  that doesn't match the plugin) or doesn't have the configured detector, it is stopped and every action fails
+  with an error balloon that says so.
+- Requests can come from any thread and are matched to answers by `id`. The bridge handles one request at a
+  time, so one writer thread sends them in order, the next only after the bridge answered the previous one. It
+  never writes while holding the lock, so a write stuck on a full pipe can't block a timeout, a settings change or
+  IDE shutdown.
+- Timeouts: the scan timeout from the settings (default 300 s) for `scan`, 30 s for the other requests, counted
+  from when the request is sent. Time spent waiting behind other requests (a mark behind a long `mellum` scan)
+  doesn't count. A bridge that times out is killed, and the next request starts a new one. A bridge that crashes
+  is replaced the same way. The bridge is killed when the IDE exits and restarted when you apply a settings change.
 - The bridge keeps the real stdout for the protocol only. It points fd 1 and `sys.stdout` at stderr, so a stray
   `print` in a detector can't corrupt the stream. Its stderr goes to the IDE log at debug level.
 - `bin/cocomellum-bridge` starts the same bridge from a shell (`$COCOMELLUM_PYTHON`, else `python3`), which is
@@ -166,8 +175,11 @@ $ printf '%s\n' '{"id":1,"op":"hello"}' \
 {"id":2,"ok":true,"spans":[{"start":10,"end":20,"source":"detector"}],"rules_path":"/tmp/tmp.…/rules/demo-….json"}
 ```
 
-Environment of the bridge: `MPG_DETECTOR` (default `regex`), `MPG_CACHE` (default `~/.cache/mpg`), and
-`MELLUM_KEY` / `MELLUM_URL`, which only the `mellum` detector reads.
+Environment of the bridge: `MPG_DETECTOR` (default `regex`), `MPG_CACHE` (default `~/.cache/mpg`), and the
+`mellum` detector's own variables, which only it reads: `MELLUM_KEY`, `MELLUM_URL`, `MELLUM_MODEL`,
+`MELLUM_THREADS`, `MELLUM_RETRIES` and `GATEWAY_BUDGET_S`. The plugin sets `MPG_DETECTOR` from the settings,
+and `MPG_CACHE` and `MELLUM_KEY` when the settings give them. Everything else, and those two when their setting
+is empty, comes from the IDE's environment.
 
 ### The rules file
 
@@ -262,39 +274,50 @@ the checkout, or `$COCOMELLUM_HOME` points to it, there's nothing to configure. 
 
 The settings are stored in `cocomellum.xml` and hold no secret. The Mellum key is kept in the IDE's password safe
 (the system keychain or KeePass). It goes only into the bridge process's environment, and never into logs,
-notifications or the settings XML. Bridge log lines that contain it are scrubbed. Applying a settings change
+notifications or the settings XML. Bridge log lines and error messages that contain it are scrubbed, and so is a
+`MELLUM_KEY` the bridge inherits from the IDE's environment when the setting is empty. Applying a settings change
 restarts the bridge with the new environment.
 
 ## Tests
 
 ```bash
-# Kotlin: headless platform tests plus the real-bridge integration test (26 tests)
+# Kotlin: headless platform tests, the real-bridge integration test and the stub-bridge tests
 cd ide-plugin
-./gradlew buildPlugin test verifyPluginStructure --console=plain
+./gradlew buildPlugin test verifyPluginStructure --console=plain   # results: build/test-results/test/*.xml
 ./gradlew verifyPlugin   # optional: JetBrains Plugin Verifier against the local IDE (first run downloads ~1.3 GB into ~/.pluginVerifier)
 
-# Python: rules, bridge and gateway wiring (from the repository root)
-python3 -m unittest discover -s gateway -p 'test_*.py'             # 81 tests, incl. test_rules, test_ide_bridge, test_shadow_rules
-python3 -m unittest discover -s live-gateway -p 'test_live_*.py'   # 124 tests, incl. test_live_rules
+# Python: the bridge alone, or everything in gateway/ and live-gateway/ (from the repository root)
+(cd gateway && MPG_DETECTOR=regex python3 -m unittest test_ide_bridge -v)
+MPG_DETECTOR=regex python3 -m unittest discover -s gateway -p 'test_*.py'
+MPG_DETECTOR=regex python3 -m unittest discover -s live-gateway -p 'test_*.py'
 ```
 
 Every Python test uses a temporary `MPG_CACHE`; nothing is written to `~/.cache/mpg`.
 
-- `SecretHighlightTest` (16), `ScanSelectedFilesTest` (1), `SettingsTest` (2) run headless with a fake scanner.
-  They cover highlight ranges (including an emoji before a span), *Mark as Secret* enablement (no selection, too
-  short, multi-line), *Not a Secret* / *Unmark* visibility at the caret and at the right-click offset, marks
-  calling the scanner and rescanning every occurrence, merged highlights, *Not a Secret* on a plain selection,
-  edits inside and next to a highlight, intentions, Clear, CRLF files, `dispose()` removing the highlighters, the
-  recursive folder scan with its skips, and the settings and color pages.
-- `BridgeProcessTest` (4) starts the real `../gateway/ide_bridge.py` with `python3`, the `regex` detector and a
+- `SecretHighlightTest`, `ScanSelectedFilesTest` and `SettingsTest` run headless with a fake scanner. They cover
+  highlight ranges (including an emoji before a span), *Mark as Secret* enablement (no selection, too short,
+  multi-line), *Not a Secret* / *Unmark* visibility at the caret and at the right-click offset, *Not a Secret* on
+  a selection next to or overlapping a highlight, marks calling the scanner and rescanning every occurrence,
+  merged highlights, *Not a Secret* on a plain selection, edits inside and next to a highlight, intentions,
+  *Unmark* of a value that is no longer in the rules, unmark by id, Clear, CRLF files, a file that changes during
+  the scan (rescanned, or reported as not scanned), a failing scan (error balloon, highlights kept), highlights
+  coming back on reopen, the balloon texts, `dispose()` removing the highlighters, the recursive folder scan with
+  its skips, and the settings and color pages.
+- `WireFormatTest` checks the request encoding (lone surrogates included), key scrubbing and the CRLF offset mapping.
+- `BridgeProcessTest` starts the real `../gateway/ide_bridge.py` with `python3`, the `regex` detector and a
   temporary `MPG_CACHE`. It covers `hello`, a scan that finds `password = hunter2xyz`, *Not a Secret* removing it,
   *Mark as Secret* finding a hostname at every occurrence, `list_rules` returning hints only, unmark by value and
-  by id, UTF-16 offsets after an emoji, a refused multi-line value, and restart. It is skipped (JUnit `Assume`) when
-  the bridge file is missing. Gradle tracks `../gateway/*.py` and `../starter/detectors.py` as test inputs, so a
-  Python change reruns it.
-- `BridgeProcessStubTest` (3) runs small Python stand-ins that misbehave: one stops reading stdin while a large
-  request is being written, one answers with a bad id, and one closes its stdout. Timeouts and `dispose()` must
-  still get through, and no process may be left running.
+  by id, UTF-16 offsets after an emoji and after lone surrogates, merged spans with their `parts`, `known` values
+  from a shadow map, a refused multi-line value, and restart. It is skipped (JUnit `Assume`) when the bridge file
+  is missing. Gradle tracks `../gateway/*.py` and `../starter/detectors.py` as test inputs, so a Python change
+  reruns it.
+- `BridgeProcessStubTest` runs small Python stand-ins for the bridge: a mark queued behind a slow scan must not
+  time out, a cancelled request must stop the bridge and the next request must get a fresh one, a wrong protocol
+  version or an unknown detector must fail with a clear message, and so must a failure while reading the
+  settings at start (never a hang). A write stuck on a full pipe, an answer with a bad id and a closed stdout
+  must not block timeouts or `dispose()` nor leave a process running, and a `MELLUM_KEY` (inherited or from the
+  settings) must be scrubbed from the crash message. The Gradle test task
+  sets a fake `MELLUM_KEY` in the test JVM's environment for that last one.
 
 ## Limits and troubleshooting
 
@@ -338,6 +361,10 @@ Every Python test uses a temporary `MPG_CACHE`; nothing is written to `~/.cache/
   "no secrets". For `mellum`, check the key in the settings (`KeyError: 'MELLUM_KEY'` means it isn't set).
 - **"The bridge did not answer within N s"**: the detector was too slow (usually `mellum` on a large file). Raise
   the scan timeout above the detector's `GATEWAY_BUDGET_S`.
+- **"… speaks bridge protocol N, but this plugin needs 1"**: the checkout and the plugin don't match. Build the
+  plugin from the same checkout, or point the settings at a matching one.
+- **"Unknown detector …"**: the *Detector* setting names a detector the checkout doesn't have. The message lists
+  the ones it has.
 - **The gateway doesn't follow a mark**: check that the gateway and the plugin use the same `MPG_CACHE`. The tool
   window shows the rules file path. Also check that the project you opened is the folder Air uses as the agent's
   working directory, because the rules are per project path.

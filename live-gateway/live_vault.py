@@ -16,6 +16,8 @@ Thread-safe: Copilot sends parallel requests and repo scans run in threads.
 
 from __future__ import annotations
 
+import base64
+import bisect
 import hashlib
 import json
 import os
@@ -30,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "starter"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(1, str(Path(__file__).resolve().parent.parent / "gateway"))  # shared ACP/sandbox/shadow modules
 import detectors  # noqa: E402
-from rules import Rules, sha  # noqa: E402  (the user's marks from the IDE plugin; no rules file = no-op)
+from rules import Rules, cache_dir, merge, project_tag, sha, write_private  # noqa: E402  (user marks, file I/O)
 from shadow import MAX_BYTES, SKIP_DIRS  # noqa: E402
 
 PLACEHOLDER = re.compile(r"<SECRET_(\d+)>")
@@ -52,10 +54,19 @@ JSON_SOURCE_KEYS = frozenset({"arguments", "partial_json"})
 SYSTEM_KEYS = frozenset({"instructions", "tools", "system"})       # top-level request keys
 SYSTEM_ROLES = frozenset({"system", "developer"})                  # message roles in messages[] / input[]
 MESSAGE_LIST_KEYS = frozenset({"messages", "input"})
-# A whole string that is a base64 data URL and nothing else (image payloads). Skipped only under the keys
-# the APIs put images in: anywhere else (tool output starting with "data:…;base64,") it is masked as text.
+# A whole string that is a base64 data URL and nothing else, under the keys the APIs put attachments in
+# (images, input_file). An image/* one is left alone (the model needs it byte for byte). Any other one is
+# decoded: UTF-8 text is masked like any text and encoded again; anything else is withheld (replaced by
+# WITHHELD_DATA_URL), since it can't be checked. A data URL anywhere else (tool output starting with
+# "data:…;base64,") is masked as text.
 DATA_URL = re.compile(r"data:[^,;]{0,100}(?:;[^,;]{0,100})*;base64,[A-Za-z0-9+/]*={0,2}", re.I)
 DATA_URL_KEYS = frozenset({"image_url", "url", "file_data"})
+WITHHELD_TOKEN = "<WITHHELD_ATTACHMENT>"
+WITHHELD_DATA_URL = "data:text/plain;base64," + base64.b64encode(
+    f"{WITHHELD_TOKEN} The privacy gateway withheld this attachment: it is not text, so it could not be "
+    "checked for secrets.".encode()).decode("ascii")
+# One escape sequence in JSON string source: a span must not cut one (see _escape_tokens).
+JSON_ESCAPE = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])')
 DETECTOR_CACHE_SIZE = 256
 
 
@@ -92,41 +103,66 @@ def _system_parts(obj) -> frozenset:
     return frozenset(ids)
 
 
-def _skip_mask(key, o: str) -> bool:
-    return key in MASK_SKIP or (key in DATA_URL_KEYS and o.startswith("data:") and DATA_URL.fullmatch(o) is not None)
+def _data_url(key, o: str) -> tuple[str, str] | None:
+    """(header, base64 payload) of a whole-string data URL under an attachment key, else None. The scheme
+    is case-insensitive (DATA_URL is too), so "DATA:text/plain;base64,..." is not let through as text."""
+    if key in DATA_URL_KEYS and o[:5].lower() == "data:" and DATA_URL.fullmatch(o) is not None:
+        head, _, payload = o.partition(",")
+        return head, payload
+    return None
 
 
-def _merge(spans):
-    out: list[list[int]] = []
-    for s, e in sorted(spans):
-        if out and s <= out[-1][1]:
-            out[-1][1] = max(out[-1][1], e)
-        else:
-            out.append([s, e])
-    return out
+def _is_image(head: str) -> bool:
+    return head[len("data:"):].split(";", 1)[0].strip().lower().startswith("image/")
 
 
-def _private_dir(p: Path) -> Path:
-    p.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(p, 0o700)
-    return p
-
-
-def _write_private(path: Path, data: bytes) -> None:
-    """Atomic write, mode 0600 from the start (the file holds secrets)."""
-    _private_dir(path.parent)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+def _data_url_text(payload: str) -> str | None:
+    """The decoded payload if it is UTF-8 text, else None."""
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+        return base64.b64decode(payload, validate=True).decode("utf-8")
+    except ValueError:  # bad base64 (binascii.Error) or not UTF-8 (UnicodeDecodeError)
+        return None
 
 
-# What the model sees instead of a gateway secret (the CA key). Not a <SECRET_N>: never restored, never numbered.
+def _skip_mask(key, o: str) -> bool:
+    if key in MASK_SKIP:
+        return True
+    url = _data_url(key, o)
+    return url is not None and _is_image(url[0])
+
+
+def _escape_tokens(text: str) -> list[tuple[int, int]]:
+    """Spans of the escape sequences in JSON string source, in order."""
+    return [m.span() for m in JSON_ESCAPE.finditer(text)] if "\\" in text else []
+
+
+def _widen(tokens: list[tuple[int, int]], s: int, e: int) -> tuple[int, int]:
+    """(s, e) widened so it does not cut an escape sequence (tokens from _escape_tokens)."""
+    i = bisect.bisect_left(tokens, (s,)) - 1  # the last token starting before s (tokens never overlap)
+    if i >= 0 and s < tokens[i][1]:
+        s = tokens[i][0]
+    j = bisect.bisect_left(tokens, (e,)) - 1
+    if j >= 0 and e < tokens[j][1]:
+        e = tokens[j][1]
+    return s, e
+
+
+def _json_unescape(src: str) -> str | None:
+    """The string that JSON string source src stands for; None if src is not the inside of one JSON string
+    (it holds a bare quote or a control character: the span crosses a string boundary)."""
+    try:
+        return json.loads(f'"{src}"')
+    except ValueError:
+        return None
+
+
+def _digest(value: str) -> str:
+    """Short hash of a vault value, for the scan cache (which sits next to the vault, 0600, like it)."""
+    return sha(value)[:16]
+
+
+# What the model sees instead of a gateway secret (the CA key), and instead of JSON source that can't be
+# restored as one value (see mask_text). Not a <SECRET_N>: never restored, never numbered.
 MASK_ONLY_TOKEN = "<GATEWAY_SECRET>"
 
 
@@ -140,13 +176,11 @@ class Vault:
             raise ValueError(f"unknown detector {detector!r} (choose from {', '.join(sorted(detectors.REGISTRY))})")
         self.detector = detector
         self._detect = detectors.REGISTRY[detector]
-        cache = Path(os.environ.get("MPG_CACHE", Path.home() / ".cache/mpg"))
-        self.path = Path(path) if path else cache / "live" / "vault.json"
+        self.path = Path(path) if path else cache_dir() / "live" / "vault.json"
         self._lock = threading.RLock()
         self._map: dict[str, str] = {}   # placeholder -> value
         self._rev: dict[str, str] = {}   # value -> placeholder
         self._next = 1
-        self._mask_only: set[str] = set()      # kept for callers; mask-only values have no <SECRET_N> at all
         self._mask_only_vals: set[str] = set()  # gateway secrets (CA key): in memory only, masked as MASK_ONLY_TOKEN
         self.generation = 0
         self._known_rx: dict[bool, tuple[re.Pattern | None, dict[str, str]]] = {}
@@ -233,7 +267,7 @@ class Vault:
         with self._lock:
             # ensure_ascii: values may hold lone surrogates; escaped they survive the round trip.
             data = json.dumps(self._map, indent=1, ensure_ascii=True).encode("ascii")
-            _write_private(self.path, data)
+            write_private(self.path, data)
 
     # --- user rules ----------------------------------------------------------------------------------
 
@@ -332,24 +366,28 @@ class Vault:
                 self._known_gen = self.generation
             return self._known_rx[json_escape]
 
-    def _learn(self, text: str, json_escape: bool = False) -> tuple[dict[tuple[int, int], str], bool]:
-        """Detector findings of text, added to the vault: ({span: value}, any new value)."""
-        values: dict[tuple[int, int], str] = {}
+    def _learn(self, text: str, json_escape: bool = False) -> tuple[dict[tuple[int, int], str | None], bool]:
+        """Detector findings of text, added to the vault: ({span: value}, any new value). In JSON source a
+        span is widened to whole escape sequences and its value stored unescaped; the value is None when
+        the span crosses a string boundary (mask_text then masks it as mask-only)."""
+        values: dict[tuple[int, int], str | None] = {}
         new = False
         if not text:
             return values, new
+        tokens = _escape_tokens(text) if json_escape else []
         for s, e in self._detector_spans(text):
-            v = text[s:e]
             if json_escape:
-                try:
-                    v = json.loads(f'"{v}"')
-                except ValueError:
-                    pass  # span cuts an escape sequence: keep the source text as the value
+                s, e = _widen(tokens, s, e)
+                v = _json_unescape(text[s:e])
+            else:
+                v = text[s:e]
             # User allowlist, after the detector cache so a new mark applies at once. JSON source is checked
             # in both its escaped (as on the wire) and unescaped (as in the editor) form.
-            if self._allow and (self._allowlisted(v) or self._allowlisted(text[s:e])):
+            if self._allow and (self._allowlisted(text[s:e]) or (v is not None and self._allowlisted(v))):
                 continue
-            if v.strip():
+            if v is None:
+                values[(s, e)] = None
+            elif v.strip():
                 # A finding inside a gateway secret (a PEM body line of the CA key) is part of it: mask-only.
                 if not any(v in mo for mo in self._mask_only_vals):
                     new |= self._add(v)[1]
@@ -361,7 +399,13 @@ class Vault:
         if id(obj) in system:
             detect = False
         if isinstance(obj, str):
-            if not _skip_mask(key, obj):
+            url = _data_url(key, obj)
+            if url is not None:
+                if not _is_image(url[0]):
+                    text = _data_url_text(url[1])
+                    if text is not None:
+                        yield text, False, detect
+            elif key not in MASK_SKIP:
                 yield obj, key in JSON_SOURCE_KEYS, detect
         elif isinstance(obj, list):
             for v in obj:
@@ -396,9 +440,11 @@ class Vault:
 
         Spans (overlaps merged): detector findings, every occurrence of a known vault value, and literal
         `<SECRET_N>` text already in the input (that becomes a value of its own, so restoring gives the
-        literal back instead of someone's secret). With json_escape the text is JSON source: a detector
-        finding is stored unescaped and known values match in their escaped form. Plain text matches known
-        values raw and escaped (see _known).
+        literal back instead of someone's secret). With json_escape the text is JSON source: spans are
+        widened to whole escape sequences, values are stored unescaped (restore escapes them again), known
+        values match in their escaped form, and a span that crosses a string boundary is masked as
+        MASK_ONLY_TOKEN (it can't come back as one JSON string value). Plain text matches known values raw
+        and escaped (see _known).
         """
         if not text:
             return text, []
@@ -407,7 +453,6 @@ class Vault:
         values, new = self._learn(text, json_escape) if detect else ({}, False)
         # Known values only after the detector's were added: a value found once is masked everywhere.
         rx, forms = self._known(json_escape)
-        spans = list(values)
         known: dict[tuple[int, int], str] = {}
         secret_spans = []  # spans of mask-only values: whatever union contains one is mask-only too
         if rx is not None:
@@ -415,23 +460,27 @@ class Vault:
                 known[m.span(1)] = forms[m.group(1)]
                 if m.group(1) in self._mask_only_forms:
                     secret_spans.append(m.span(1))
-        secret_spans += [sp for sp, v in values.items() if any(v in mo for mo in self._mask_only_vals)]
-        spans += known
-        literal = [m.span() for m in PLACEHOLDER.finditer(text)]
-        spans += literal
+        secret_spans += [sp for sp, v in values.items()
+                         if v is not None and any(v in mo for mo in self._mask_only_vals)]
+        spans = [*values, *known, *(m.span() for m in PLACEHOLDER.finditer(text))]
         if not spans:
             return text, []
+        tokens = _escape_tokens(text) if json_escape else []
+        if tokens:
+            spans = [_widen(tokens, s, e) for s, e in spans]
         pieces, used, last = [], [], 0
-        for s, e in _merge(spans):
+        for s, e in merge(spans):
             if (s, e) in values:
                 value = values[(s, e)]
             elif (s, e) in known:
                 value = known[(s, e)]
-            else:  # a union of overlapping spans, or a literal placeholder: the source text is the value
+            elif json_escape:  # a union of overlapping spans, or a literal placeholder
+                value = _json_unescape(text[s:e])
+            else:
                 value = text[s:e]
-            if not value.strip():
+            if value is not None and not value.strip():
                 continue
-            if value in self._mask_only_vals or any(a < e and s < b for a, b in secret_spans):
+            if value is None or value in self._mask_only_vals or any(a < e and s < b for a, b in secret_spans):
                 pieces += [text[last:s], MASK_ONLY_TOKEN]
                 used.append(MASK_ONLY_TOKEN)
                 last = e
@@ -446,14 +495,15 @@ class Vault:
             self.save()
         return "".join(pieces), used
 
-    def mask_json(self, obj, _key: str | None = None) -> tuple[object, list[str]]:
+    def mask_json(self, obj) -> tuple[object, list[str]]:
         """Mask every string in a JSON structure (returns a new structure). Protocol fields (MASK_SKIP)
-        and base64 image data URLs are left alone; tool-call arguments are masked as JSON source.
+        and base64 image data URLs are left alone, other attachment data URLs are masked inside (see
+        DATA_URL); tool-call arguments are masked as JSON source.
         Two passes: the detector sees every string first (learn_json), then known values are masked
         everywhere, so a value found late in the request is not sent bare where it appeared earlier."""
         used: list[str] = []
-        self.learn_json(obj if _key is None else {_key: obj})
-        system = _system_parts(obj) if _key is None else frozenset()
+        self.learn_json(obj)
+        system = _system_parts(obj)
 
         def walk(o, key, detect=True):
             if id(o) in system:
@@ -461,17 +511,35 @@ class Vault:
             if isinstance(o, str):
                 if _skip_mask(key, o):
                     return o
+                url = _data_url(key, o)
+                if url is not None:
+                    return self._mask_data_url(o, *url, detect, used)
                 masked, phs = self.mask_text(o, json_escape=key in JSON_SOURCE_KEYS, detect=detect)
                 used.extend(phs)
                 return masked
             if isinstance(o, list):
                 return [walk(v, key, detect) for v in o]
             if isinstance(o, dict):
-                root = o is obj and _key is None
-                return {k: walk(v, k, detect and not (root and k in SYSTEM_KEYS)) for k, v in o.items()}
+                return {k: walk(v, k, detect and not (o is obj and k in SYSTEM_KEYS)) for k, v in o.items()}
             return o
 
-        return walk(obj, _key), used
+        return walk(obj, None), used
+
+    def _mask_data_url(self, url: str, head: str, payload: str, detect: bool, used: list[str]) -> str:
+        """A non-image attachment data URL: its UTF-8 text masked and encoded again, or, if it is not text,
+        WITHHELD_DATA_URL (fail closed: it can't be checked for secrets)."""
+        text = _data_url_text(payload)
+        if text is None:
+            mime = head[len("data:"):].split(";", 1)[0] or "untyped"
+            print(f"[gateway-live] withheld a {mime} attachment: it is not text, so it can't be checked for "
+                  "secrets", file=sys.stderr, flush=True)
+            used.append(WITHHELD_TOKEN)
+            return WITHHELD_DATA_URL
+        masked, phs = self.mask_text(text, detect=detect)
+        if not phs:
+            return url
+        used.extend(phs)
+        return f"{head},{base64.b64encode(masked.encode()).decode('ascii')}"
 
     # --- restoring -----------------------------------------------------------------------------------
 
@@ -479,15 +547,16 @@ class Vault:
         """Known placeholders → values; unknown ones stay. json_escape: the text is JSON source, so the
         value goes in escaped. allowed: if given, only these placeholders are restored (the ones that went
         upstream on this connection), so a model or a prompt injection can't enumerate <SECRET_1..N> and
-        have the proxy write other workspaces' secrets into a tool call. Mask-only values never restore."""
+        have the proxy write other workspaces' secrets into a tool call. Mask-only values have no <SECRET_N>,
+        so nothing restores them."""
         if "<SECRET_" not in text:
             return text
-        m, mask_only = self._map, self._mask_only
+        m = self._map
 
         def sub(x):
             ph = x.group(0)
             v = m.get(ph)
-            if v is None or ph in mask_only or (allowed is not None and ph not in allowed):
+            if v is None or (allowed is not None and ph not in allowed):
                 return ph
             return _json_escape(v) if json_escape else v
 
@@ -508,13 +577,15 @@ class Vault:
     # --- repo scan -----------------------------------------------------------------------------------
 
     def _scan_cache_path(self, real: Path) -> Path:
-        tag = f"{real.name or 'root'}-{hashlib.sha256(str(real).encode()).hexdigest()[:10]}"
-        return self.path.parent / f"scan-{tag}.json"
+        return self.path.parent / f"scan-{project_tag(real)}.json"
 
     def scan_repo(self, root) -> dict:
         """Learn the secret values of a repo in place: read-only, nothing copied. Blocking; run it in a
         thread. Per-file cache keyed by (mtime_ns, size) holds placeholders only (values live in the
-        vault), so a second session re-reads only changed files."""
+        vault), so a second session re-reads only changed files. The cache also keeps a short hash of each
+        placeholder's value: a vault that was deleted and has since numbered other values reuses the same
+        placeholder names, and an entry is only trusted while its placeholders still stand for its values.
+        The gateway's own cache dir is never read, even when the project contains it."""
         t0 = time.monotonic()
         real = Path(os.path.realpath(root))
         if not real.is_dir():
@@ -529,16 +600,18 @@ class Vault:
         except (OSError, ValueError):
             cache = {}
         old = cache.get("files", {}) if isinstance(cache.get("files"), dict) else {}
-        own_dir = os.path.realpath(self.path.parent)
+        old_digests = cache.get("values", {}) if isinstance(cache.get("values"), dict) else {}
+        # The vaults, rules, CA key and logs: secrets of their own, and the CA key is mask-only.
+        own_dirs = {os.path.realpath(self.path.parent), os.path.realpath(cache_dir())}
 
         skipped = {"links": 0, "large": 0, "binary": 0, "unreadable": 0}
         entries: dict[str, dict] = {}
         todo: list[tuple[str, Path, os.stat_result]] = []
         files = cached = 0
-        known = self.mapping()
+        trusted = {ph for ph, v in self.mapping().items() if old_digests.get(ph) == _digest(v)}
         for dirpath, dirs, names in os.walk(real, followlinks=False):
             dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not os.path.islink(os.path.join(dirpath, d))
-                       and os.path.realpath(os.path.join(dirpath, d)) != own_dir]
+                       and os.path.realpath(os.path.join(dirpath, d)) not in own_dirs]
             for n in names:
                 p = Path(dirpath, n)
                 try:
@@ -558,7 +631,7 @@ class Vault:
                 rel = str(p.relative_to(real))
                 e = old.get(rel)
                 if (isinstance(e, dict) and e.get("m") == st.st_mtime_ns and e.get("s") == st.st_size
-                        and all(ph in known for ph in e.get("p", []))):
+                        and all(ph in trusted for ph in e.get("p", []))):
                     entries[rel] = e
                     cached += 1
                     skipped["binary"] += bool(e.get("b"))
@@ -580,7 +653,8 @@ class Vault:
                     phs = []
                     for s, e in spans.get(rel, []):
                         v = text[s:e]
-                        if v.strip() and not self._allowlisted(v):
+                        # Like _learn: a finding inside a gateway secret (the CA key) is never numbered.
+                        if v.strip() and not self._allowlisted(v) and not any(v in mo for mo in self._mask_only_vals):
                             phs.append(self._add(v)[0])
                     st = stats_of[rel]
                     entries[rel] = {"m": st.st_mtime_ns, "s": st.st_size, "p": sorted(set(phs))}
@@ -610,8 +684,12 @@ class Vault:
         meta = {"root": str(real), "detector": self.detector}
         if allow_fp:
             meta["allow"] = allow_fp
-        _write_private(cache_path, json.dumps({**meta, "files": entries}, ensure_ascii=True).encode("ascii"))
-        values_found = len({ph for e in entries.values() for ph in e.get("p", [])})
+        found = {ph for e in entries.values() for ph in e.get("p", [])}
+        mapping = self.mapping()
+        digests = {ph: _digest(mapping[ph]) for ph in sorted(found) if ph in mapping}
+        write_private(cache_path, json.dumps({**meta, "values": digests, "files": entries},
+                                              ensure_ascii=True).encode("ascii"))
+        values_found = len(found)
         return {"root": str(real), "files": files, "scanned": scanned,
                 "cached": cached, "skipped": skipped, "values_found": values_found, "new_values": new_values,
                 "seconds": round(time.monotonic() - t0, 2)}
@@ -636,8 +714,7 @@ class VaultSet:
     NO_PROJECT = "_no-project.json"
 
     def __init__(self, directory: Path | None = None, detector: str | None = None):
-        cache = Path(os.environ.get("MPG_CACHE", Path.home() / ".cache/mpg"))
-        self.dir = Path(directory) if directory else cache / "live" / "vaults"
+        self.dir = Path(directory) if directory else cache_dir() / "live" / "vaults"
         self._lock = threading.RLock()
         self._roots: dict[str, Vault] = {}       # real path → vault
         self._sessions: dict[str, str] = {}      # sessionId → real path
@@ -659,10 +736,8 @@ class VaultSet:
         with self._lock:
             v = self._roots.get(real)
             if v is None:
-                p = Path(real)
-                tag = f"{p.name or 'root'}-{hashlib.sha256(real.encode()).hexdigest()[:10]}"
-                # That project's rules; the no-project vault has none.
-                v = self._roots[real] = self._open(self.dir / f"{tag}.json", self._detector_name,
+                # The same tag as the project's rules file; the no-project vault has no rules.
+                v = self._roots[real] = self._open(self.dir / f"{project_tag(real)}.json", self._detector_name,
                                                    Rules.for_project(real))
             return v
 

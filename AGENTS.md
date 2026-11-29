@@ -22,12 +22,51 @@ If this file and the README disagree, the README wins.
 
 ## Where things live
 
-- `starter/`: the reference gateway. Prefer working in a copy (e.g. `gateway/`) so the baseline stays
-  available for comparison; the Dockerfile path is part of the submission, the build context is its directory.
-- `organizers/score.py`: the scorer used for the final run. Do not modify it.
+The challenge kit (from the organizers):
+
+- `README.md`: the challenge text. Do not edit it.
+- `starter/`: the reference gateway (`gateway.py` with the `sanitize`/`restore` CLI, `detectors.py`, `Dockerfile`).
+  Keep it as the baseline for comparison; for a changed submission, work in a copy in a new directory. The
+  Dockerfile path is part of the submission and the build context is its directory. No copy exists yet: the
+  submission image is still `starter/Dockerfile` unless the team decides otherwise.
+- `organizers/score.py`: the scorer used for the final run, and `organizers/docker_gateway.sh`, which runs an
+  image as the gateway. Do not modify them.
 - `bench/dev/`: data and labels. Read-only. `bench/licenses/`: upstream licenses, not data.
-- `gateway/`: the new gateway, to work with acp
-- `notes/`: for notes on progress. Whenever completing a step, update the relevant notes in here.
+
+The team's work (the Air bonus and the demo; none of it is part of the scored image):
+
+- `gateway/`: **Co-Co Mellum**, the ACP gateway for JetBrains Air. Copilot CLI works on a sanitized shadow copy
+  of the repo; real values are restored in everything that goes back to Air, and edits are synced to the real
+  repo at turn end. `acp_proxy.py` (entry point, ACP transport), `acp_gateway.py` (privacy rules), `shadow.py`
+  (shadow copy and sync), `sandbox.py` (bubblewrap around the agent), `rules.py` (per-project user rules, shared
+  by the IDE plugin and both gateways), `ide_bridge.py` (JSON-lines bridge for the IntelliJ plugin),
+  `acp_smoke.py` (drives an ACP agent the way Air does, without the IDE), `acp_log_summary.py` (summarizes a
+  traffic log), `test_*.py`. It has no Dockerfile and no `sanitize`/`restore` CLI.
+- `live-gateway/`: **Co-Co Mellum Live**, the second Air gateway. Copilot works on the real repo; a local HTTPS
+  proxy masks Copilot's own model requests and restores the streamed answers. See `live-gateway/README.md`.
+- `ide-plugin/`: the IntelliJ plugin (Kotlin, Gradle). It highlights what the detector would mask and writes
+  *Not a Secret* / *Mark as Secret* into the rules file both gateways read, through `gateway/ide_bridge.py`.
+  See `ide-plugin/README.md`.
+- Both gateways and the bridge use the detectors in `starter/detectors.py` (`MPG_DETECTOR`, default `regex`;
+  the live gateway refuses `mellum`).
+  Their state (shadow copies, mappings, vaults, rules, logs) lives in `~/.cache/mpg`, or in `MPG_CACHE` if set.
+- `bin/`: launchers.
+  - `gateway-acp`: ACP entry point of Co-Co Mellum (`gateway/acp_proxy.py`).
+  - `gateway-live`: ACP entry point of Co-Co Mellum Live (`live-gateway/live_gateway.py`).
+  - `install-air`: registers one of the two launchers in `~/.jetbrains/acp.json`.
+  - `cocomellum-bridge`: starts `gateway/ide_bridge.py`, to try the bridge protocol by hand from a shell (the
+    IntelliJ plugin runs `<python> -u <checkout>/gateway/ide_bridge.py` itself).
+  - `model-view`: prints what Copilot's model received through `gateway-live`, from the gateway's logs.
+- `air/acp.json`: an example `~/.jetbrains/acp.json` entry for `bin/gateway-acp` (replace `/path/to/cocomellum`,
+  or let `bin/install-air` write it).
+- `notes/`: notes on progress. Whenever completing a step, update the relevant notes in here.
+  - `air-integration-checklist.md`: plan, setup and progress of Co-Co Mellum (`gateway/`) in Air.
+  - `live-gateway.md`: design, captured Copilot wire format and checklist of Co-Co Mellum Live.
+  - `ide-plugin.md`: plan and checklist of the IntelliJ plugin and its bridge.
+  - `starter-baseline.md`: offline dev scores of the unmodified starter, its known weak spots, scorer facts.
+  - `llm-api-proxy-plan.md`: the plan for an OpenAI-compatible proxy endpoint. Not built; superseded by
+    `live-gateway/`. Kept as history.
+- `results/`: local score reports (git-ignored), e.g. `results/baseline/` from `notes/starter-baseline.md`.
 
 ## Gateway contract (checked by `organizers/score.py`)
 
@@ -84,7 +123,7 @@ python organizers/score.py --bench bench/dev --sample 5 --seed 1 --jobs 1 --gate
 
 # the submission image; by default docker_gateway.sh gives the container NO network, so Mellum2 calls fail
 # (a good test of failing closed). With Mellum2 on a sample, give it a network and the key:
-docker build -t my-gateway <your gateway dir>/
+docker build -t my-gateway starter/   # or the directory of your submission copy
 python organizers/score.py --bench bench/dev --gateway "organizers/docker_gateway.sh my-gateway" --jobs 8
 GATEWAY_NET=bridge GATEWAY_ENV="MELLUM_KEY=$MELLUM_KEY" python organizers/score.py --bench bench/dev \
   --sample 5 --seed 1 --jobs 1 --gateway "organizers/docker_gateway.sh my-gateway"
@@ -94,3 +133,13 @@ GATEWAY_NET=bridge GATEWAY_ENV="MELLUM_KEY=$MELLUM_KEY" python organizers/score.
 
 Before reporting a number, run the full dev set offline and through the Docker image, and check the
 slowest repo's `time` in the report against the 300 s limit.
+
+Tests of the team's components (offline: no key, no network, no Copilot; every Python test uses a temporary
+`MPG_CACHE`):
+
+```bash
+MPG_DETECTOR=regex python3 -m unittest discover -s gateway -p 'test_*.py'
+MPG_DETECTOR=regex python3 -m unittest discover -s live-gateway -p 'test_*.py'
+# needs JDK 25 and a local IntelliJ IDEA 2026.3 (see ide-plugin/README.md, "Build and install")
+(cd ide-plugin && ./gradlew buildPlugin test verifyPluginStructure --console=plain)
+```

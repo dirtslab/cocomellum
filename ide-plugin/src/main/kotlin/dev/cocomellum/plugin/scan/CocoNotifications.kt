@@ -18,6 +18,7 @@ object CocoNotifications {
         val hint = when (e.kind) {
             ScannerException.Kind.BRIDGE_MISSING -> "Set the Co-Co Mellum checkout in the settings."
             ScannerException.Kind.PYTHON_NOT_FOUND -> "Set the Python interpreter in the settings."
+            ScannerException.Kind.BAD_SETUP -> "Check the Co-Co Mellum checkout and the detector in the settings."
             else -> null
         }
         val content = listOfNotNull(e.message?.let(::escape)?.replace("\n", "<br>"), hint).joinToString("<br>")

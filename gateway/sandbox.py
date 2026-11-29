@@ -5,7 +5,8 @@ Copilot doesn't ask for relative paths (`cat ../../maps/*.json` read the real va
 those files simply don't exist. The agent sees:
 
     /usr, /etc (+ /bin, /lib, ... links)   read-only system
-    the agent's binary directory           read-only
+    the agent's binary directory           read-only (only the binary itself when that directory is $HOME,
+                                           holds $HOME or the cache, e.g. a binary right in ~ or /)
     $MPG_CACHE/shadow                      read-write: the sanitized shadow copies, nothing else of the cache
     $MPG_CACHE/agent                       read-write: the agent's own home/cache (COPILOT_HOME, ...)
     $HOME, /tmp, /run                      empty tmpfs (so ~/.copilot transcripts, keyrings, real repos,
@@ -61,6 +62,16 @@ def _copilot_token(env: dict) -> str | None:
         return None
 
 
+def _ro_view(binary: Path, home: Path, cache: Path) -> Path:
+    """What to bind read-only for the agent's binary: its directory, so files next to it work, unless that
+    directory is or holds $HOME or the cache (binding it would undo the empty $HOME or show the mapping
+    files); then only the binary itself."""
+    d = binary.parent
+    if home.resolve().is_relative_to(d) or cache.resolve().is_relative_to(d):
+        return binary
+    return d
+
+
 def wrap(downstream: list[str], cache: Path, env: dict) -> tuple[list[str], dict, list[str]]:
     """Return (argv, env, notes) to start the downstream agent sandboxed. env is modified copy."""
     bwrap = shutil.which("bwrap")
@@ -101,7 +112,8 @@ def wrap(downstream: list[str], cache: Path, env: dict) -> tuple[list[str], dict
             argv += ["--ro-bind", top, top]
     argv += ["--tmpfs", str(home)]
     if not str(binary).startswith(("/usr/", "/bin/", "/sbin/")):
-        argv += ["--ro-bind", str(binary.parent), str(binary.parent)]
+        view = str(_ro_view(binary, home, cache))
+        argv += ["--ro-bind", view, view]
     for extra in filter(None, os.environ.get("MPG_SANDBOX_RO", "").split(":")):
         argv += ["--ro-bind-try", extra, extra]
     argv += ["--bind", str(shadows), str(shadows), "--bind", str(agent_dir), str(agent_dir)]
@@ -112,7 +124,7 @@ def wrap(downstream: list[str], cache: Path, env: dict) -> tuple[list[str], dict
 
 
 if __name__ == "__main__":  # print the bwrap command for a downstream, e.g. `python3 sandbox.py copilot-acp --acp`
-    from shadow import CACHE
-    a, _, n = wrap(sys.argv[1:], CACHE, dict(os.environ))
+    from rules import cache_dir
+    a, _, n = wrap(sys.argv[1:], cache_dir(), dict(os.environ))
     print(" ".join(a))
     print("\n".join(n))

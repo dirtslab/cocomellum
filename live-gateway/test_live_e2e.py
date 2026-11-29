@@ -7,14 +7,16 @@ LiveGateway together (no fakes in between), and the bin/gateway-live process wit
 Everything runs on 127.0.0.1. The upstream is a local TLS server with its own CA (upstream_addr/upstream_ssl);
 the downstream agent is a tiny Python script. No Copilot, no GitHub, no Mellum, no network.
 
-    cd cocomellum && python3 -m unittest discover -s live-gateway -p 'test_live_*.py' -v
+    cd cocomellum && python3 -m unittest discover -s live-gateway -p 'test_*.py' -v
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import http.client
+import io
 import json
 import os
 import queue
@@ -29,6 +31,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 # Before any gateway import: shadow.py reads MPG_CACHE at import time. Never touch the real ~/.cache/mpg.
 _TMP = tempfile.TemporaryDirectory(prefix="mpg-live-e2e-")
@@ -40,8 +43,10 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(1, str(HERE.parent / "gateway"))  # shared ACP/sandbox/shadow modules
 
+import model_view  # noqa: E402
+import rules  # noqa: E402
 from acp_gateway import AGENT, AIR  # noqa: E402
-from live_gateway import LiveGateway  # noqa: E402
+from live_gateway import LiveGateway, ProjectVaults  # noqa: E402
 from live_mitm import CertAuthority, LiveProxy, Stats  # noqa: E402
 from live_vault import PLACEHOLDER, ScanGate, Vault  # noqa: E402
 
@@ -328,6 +333,38 @@ class WiringTest(unittest.TestCase):
                 self.assertNotIn(PASSWORD.encode(), data, p)
                 self.assertNotIn(PASSWORD_JSON.encode(), data, p)
 
+        # bin/model-view reads that evidence back: the one call, its placeholder and the raw answer.
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"MPG_LOGS": str(self.tmp / "logs")}), contextlib.redirect_stdout(out):
+            self.assertEqual(model_view.main(["--no-color", "--answers", "--max-chars", "0"]), 0)
+        view = out.getvalue()
+        self.assertIn("model call #1", view)
+        self.assertNotIn("model call #2", view)
+        self.assertIn(f"Is {ph} strong enough?", view)
+        self.assertIn(f"The password is {ph}.", view)  # the answer before the proxy restored it
+        self.assertNotIn(PASSWORD, view)
+        self.assertNotIn(PASSWORD_JSON, view)
+
+    def test_broken_project_vault_fails_closed(self):
+        """A corrupt rules file: the project's vault can't open, so the proxy refuses its model calls (502,
+        nothing sent upstream) instead of masking them with the no-project vault."""
+        rules_file = rules.rules_path(self.repo)
+        rules_file.parent.mkdir(parents=True, exist_ok=True)
+        rules_file.write_text("{not json")
+        self.addCleanup(rules_file.unlink, missing_ok=True)
+        vaults = ProjectVaults(self.tmp / "vaults", detector="regex")
+        self.proxy.vault = vaults
+        gw = LiveGateway(vaults, self.stats, self.gate)
+        asyncio.run(gw.from_air({"jsonrpc": "2.0", "id": 1, "method": "session/new",
+                                 "params": {"cwd": str(self.repo), "mcpServers": []}}))
+        asyncio.run(gw.from_agent({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "s1"}}))
+        self.assertTrue(self.gate.wait(20))
+        status, body = self.copilot_post("/responses", {"model": "m", "input": f"pw {PASSWORD}"})
+        self.assertEqual(status, 502, body)
+        self.assertIn("mpg_failed_closed", body)
+        self.assertEqual(self.api.requests, [])
+        self.assertEqual(self.stats.snapshot()["failed_closed"], 1)
+
 
 FAKE_AGENT = r'''
 import base64, gzip, http.client, json, os, ssl, sys
@@ -472,6 +509,37 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(vault.get("<SECRET_1>"), PASSWORD)  # the repo scan ran against the real repo, in place
         self.assertEqual(oct(vaults[0].stat().st_mode & 0o777), "0o600")
         self.assertFalse((cache / "live/vault.json").exists())  # no global vault any more
+
+    def test_agent_exit_with_stdin_open(self):
+        """The agent dies while Air keeps our stdin open: the gateway exits with the agent's code, without a
+        'Fatal Python error' abort from the thread still reading stdin."""
+        tmp = Path(tempfile.mkdtemp(dir=_TMP.name))
+        agent = tmp / "agent.py"
+        agent.write_text(textwrap.dedent("""
+            import json, sys
+            m = json.loads(sys.stdin.readline())
+            print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": 1}}), flush=True)
+            sys.exit(3)
+        """))
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("MPG_", "MELLUM_", "GATEWAY_")) and k.lower() not in ("https_proxy", "http_proxy")
+               and k != "NODE_EXTRA_CA_CERTS"}
+        env.update(MPG_CACHE=str(tmp / "cache"), HOME=str(tmp / "home"), MPG_SANDBOX="0")
+        p = subprocess.Popen([str(ROOT / "bin/gateway-live"), "--downstream", sys.executable, str(agent)],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        p.stdin.write(b'{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}\n')
+        p.stdin.flush()
+        try:
+            code = p.wait(timeout=30)  # stdin still open
+        finally:
+            p.stdin.close()
+        out, err = p.stdout.read(), p.stderr.read()
+        p.stdout.close()
+        p.stderr.close()
+        self.assertNotIn(b"Fatal Python error", err)
+        self.assertEqual(code, 3, err)
+        self.assertEqual(json.loads(out)["id"], 0)
 
 
 if __name__ == "__main__":

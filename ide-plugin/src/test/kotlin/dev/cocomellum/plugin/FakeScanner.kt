@@ -23,11 +23,19 @@ class FakeScanner(vararg detected: String) : SecretScanner {
     /** The text of the last scan, as the plugin sent it. */
     var lastText: String? = null
 
+    /** Runs inside every scan, before the answer (to edit the document meanwhile, say). */
+    var onScan: (() -> Unit)? = null
+
+    /** Thrown by every scan when set, like a failing detector. */
+    var scanError: ScannerException? = null
+
     override fun hello() = HelloInfo(1, "fake", listOf("fake"))
 
     override fun scan(project: String, path: String, text: String): ScanResult {
         calls += "scan $path"
         lastText = text
+        onScan?.invoke()
+        scanError?.let { throw it }
         val spans = mutableListOf<Span>()
         for (v in detected) if (v !in notSecrets) spans += occurrences(text, v).map { Span(it.first, it.last + 1, SpanSource.DETECTOR) }
         for (v in secrets) spans += occurrences(text, v).map { Span(it.first, it.last + 1, SpanSource.USER) }
@@ -68,7 +76,11 @@ class FakeScanner(vararg detected: String) : SecretScanner {
         return secrets.remove(value) or notSecrets.remove(value)
     }
 
-    override fun unmarkById(project: String, id: String): Boolean = unmark(project, id)
+    /** The ids of [listRules] are the values themselves here. */
+    override fun unmarkById(project: String, id: String): Boolean {
+        calls += "unmark_by_id $id"
+        return secrets.remove(id) or notSecrets.remove(id)
+    }
 
     override fun listRules(project: String) =
         RulesList("/fake/rules.json", secrets.map { RuleEntry(it, it.take(3)) }, notSecrets.map { RuleEntry(it, it.take(3)) })

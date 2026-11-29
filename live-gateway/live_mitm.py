@@ -4,11 +4,13 @@
     HTTPS_PROXY=http://mpg:<token>@127.0.0.1:<port>
     NODE_EXTRA_CA_CERTS=<our CA>
 
-    *.githubcopilot.com   TLS terminated with a per-host leaf signed by the gateway CA. Every request body is
-                          decompressed (zstd/gzip/deflate) and masked (vault.mask_json); every JSON, SSE and
-                          WebSocket answer is restored (live_stream), SSE live, event by event. Only the
-                          placeholders sent upstream on that connection are restored: any other <SECRET_N>
-                          (guessed, another workspace's, the CA key) stays literal.
+    *.githubcopilot.com   TLS terminated with a per-host leaf signed by the gateway CA. Every request body and
+                          client WebSocket message is decompressed (zstd/gzip/deflate) and masked
+                          (vault.mask_json); the request line (path, query string) and the headers are
+                          forwarded as they are. Every JSON, SSE and WebSocket answer is restored
+                          (live_stream), SSE live, event by event. Only the placeholders sent upstream on that
+                          connection are restored: any other <SECRET_N> (guessed, another workspace's, the CA
+                          key) stays literal.
     telemetry.*           answered locally, never forwarded (it carries file contents), unless telemetry="mask"
     anything else         blind tunnel (auth, user info), logged by host
 
@@ -16,8 +18,10 @@ Fail closed: a request body that can't be decoded or masked (unknown encoding, n
 exception) is answered with 502 and never forwarded. On a WebSocket the same cases close with 1008.
 
 The JSONL log (0600) holds one line per request. With MPG_LIVE_LOG_BODIES (default on) the *masked* request
-body and the raw upstream answer go to live-bodies/: both only ever contain placeholders, so together they are
-the evidence of exactly what left the machine.
+body and the raw upstream answer go to live-bodies/<id>.req[.json] and <id>.resp (the id of the log line; it
+holds the pid, so gateways sharing the directory never overwrite each other's files). A WebSocket answer is
+saved as one SSE-style "data:" block per upstream text message. Both only ever contain placeholders, so together
+they are the evidence of exactly what left the machine.
 """
 
 from __future__ import annotations
@@ -46,7 +50,6 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(1, str(Path(__file__).resolve().parent.parent / "gateway"))  # shared ACP/sandbox/shadow modules
 from live_stream import SSEParser, StreamRestorer, restore_sse_close, restore_sse_event  # noqa: E402
 
 MAX_HEAD = 64 * 1024
@@ -143,11 +146,10 @@ class Stats:
         self._placeholders: set[str] = set()
         self._kept: set[str] = set()  # "<SECRET_N> (tool)": left literal in a shell/web tool call
 
-    def record_request(self, host: str, method: str, path: str, model_call: bool, placeholders: list[str],
-                       masked: int) -> None:
+    def record_request(self, model_call: bool, placeholders: list[str]) -> None:
         with self._lock:
             self._n["model_calls" if model_call else "other_requests"] += 1
-            self._n["masked"] += masked
+            self._n["masked"] += len(placeholders)
             self._placeholders.update(placeholders)
 
     def _bump(self, key: str) -> None:
@@ -351,12 +353,35 @@ def _zstd_ctypes(body: bytes) -> bytes:
 
 
 def _zstd_cli(body: bytes) -> bytes:
-    r = subprocess.run(["zstd", "-dc"], input=body, capture_output=True, timeout=60)
-    if r.returncode:
-        raise ValueError(f"zstd -dc failed: {r.stderr.decode('utf-8', errors='replace').strip()[-200:]}")
-    if len(r.stdout) > MAX_DECOMPRESSED:
-        raise ValueError("zstd: decompressed body too large")
-    return r.stdout
+    """zstd -dc, its output read in pieces so a zip bomb is stopped at MAX_DECOMPRESSED, not buffered whole."""
+    p = subprocess.Popen(["zstd", "-dc", "-q"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL)
+
+    def feed() -> None:
+        with contextlib.suppress(OSError):  # BrokenPipeError when zstd fails or is killed early
+            p.stdin.write(body)
+        with contextlib.suppress(OSError):
+            p.stdin.close()
+
+    writer = threading.Thread(target=feed, daemon=True)
+    writer.start()
+    timer = threading.Timer(60, p.kill)
+    timer.start()
+    out = bytearray()
+    try:
+        while piece := p.stdout.read(65536):
+            out += piece
+            if len(out) > MAX_DECOMPRESSED:
+                p.kill()
+                raise ValueError("zstd: decompressed body too large")
+    finally:
+        code = p.wait()
+        timer.cancel()
+        writer.join()
+        p.stdout.close()
+    if code:
+        raise ValueError(f"zstd -dc failed (exit {code})")
+    return bytes(out)
 
 
 def _zstd(body: bytes) -> bytes:
@@ -662,9 +687,11 @@ def _split_hostport(target: str) -> tuple[str, int]:
         port = rest.lstrip(":")
     else:
         host, _, port = target.rpartition(":")
+    # "host." is the same host: without the trailing dot it would miss the MITM suffixes (a blind tunnel).
+    host = host.lower().rstrip(".")
     if not host or not port.isdigit() or not 0 < int(port) < 65536:
         raise ValueError(f"bad CONNECT target {target[:80]!r}")
-    return host.lower(), int(port)
+    return host, int(port)
 
 
 class _Upstream:
@@ -747,6 +774,7 @@ class _NullVault:
 
 
 _NULL_VAULT = _NullVault()
+_body_ids = itertools.count(1)  # shared by every LiveProxy of the process: with the pid, ids never repeat
 
 
 class LiveProxy:
@@ -779,7 +807,6 @@ class LiveProxy:
         self._conns: set = set()
         self._server_ctx: dict[str, ssl.SSLContext] = {}
         self._client_ctx: ssl.SSLContext | None = None
-        self._ids = itertools.count(1)
 
     # --- lifecycle -------------------------------------------------------------------------------------
 
@@ -880,8 +907,17 @@ class LiveProxy:
         with contextlib.suppress(OSError):
             _write_private(self.bodies_dir / f"{rid}{suffix}", data)
 
+    def _append_body(self, rid: str, suffix: str, data: bytes) -> None:
+        if not self.log_bodies or not data:
+            return
+        with contextlib.suppress(OSError):
+            fd = os.open(self.bodies_dir / f"{rid}{suffix}", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "ab") as f:
+                f.write(data)
+
     def _new_id(self) -> str:
-        return f"{time.strftime('%H%M%S')}-{next(self._ids):05d}"
+        """Body file names: unique across gateway processes, which all write to the same live-bodies/."""
+        return f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{next(_body_ids):05d}"
 
     # --- TLS contexts / upstream -----------------------------------------------------------------------
 
@@ -990,7 +1026,6 @@ class LiveProxy:
         return _parse_head_lines([ln for ln in lines if ln])
 
     def _handle_client(self, sock: socket.socket) -> None:
-        conn = sock
         try:
             sock.settimeout(IDLE_TIMEOUT)
             try:
@@ -1024,7 +1059,7 @@ class LiveProxy:
                 sock.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 return
             if self._is_mitm(host):
-                conn = self._mitm(sock, host, port)
+                self._mitm(sock, host, port)
             else:
                 self._tunnel(sock, host, port)
         except (ConnectionError, TimeoutError, ssl.SSLEOFError, _ClientGone):
@@ -1033,11 +1068,8 @@ class LiveProxy:
             self._log(kind="error", error=f"{type(e).__name__}: {e}"[:500])
         finally:
             self._untrack(sock)
-            self._untrack(conn)
             with contextlib.suppress(OSError):
-                conn.close()
-            with contextlib.suppress(OSError):
-                sock.close()
+                sock.close()  # a no-op once _mitm wrapped it: the TLS socket owns the fd then
 
     def _tunnel(self, sock: socket.socket, host: str, port: int) -> None:
         t0 = time.monotonic()
@@ -1077,28 +1109,31 @@ class LiveProxy:
             self._log(kind="tunnel", host=host, port=port, bytes_up=counts["up"], bytes_down=counts["down"],
                       ms=round((time.monotonic() - t0) * 1000))
 
-    def _mitm(self, sock: socket.socket, host: str, port: int):
+    def _mitm(self, sock: socket.socket, host: str, port: int) -> None:
         try:
             ctx = self._server_context(host)
         except (ValueError, RuntimeError, OSError) as e:
             self._log(kind="tls", host=host, error=f"{type(e).__name__}: {e}"[:300])
             sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            return sock
+            return
         sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         self._untrack(sock)
         tls = ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)  # detaches sock
         self._track(tls)
-        try:
-            tls.do_handshake()
-        except (ssl.SSLError, OSError) as e:
-            self._log(kind="tls", host=host, error=f"client TLS handshake failed: {e}"[:300])
-            return tls
-        client = _Reader(tls)
+        # From here on this method owns the client connection: however it ends (client gone, idle timeout,
+        # a bug), the TLS socket is closed, so the fd is freed and the client sees the connection end.
         up = _Upstream(self, host, port)
-        # Placeholders that went upstream on this connection, per project vault: only these are restored in
-        # its answers. Responses requests carry the whole history, so everything the model may echo was sent here.
-        sent: dict[int, set[str]] = {}
         try:
+            try:
+                tls.do_handshake()
+            except (ssl.SSLError, OSError) as e:
+                self._log(kind="tls", host=host, error=f"client TLS handshake failed: {e}"[:300])
+                return
+            client = _Reader(tls)
+            # Placeholders that went upstream on this connection, per project vault: only these are restored
+            # in its answers. Responses requests carry the whole history, so everything the model may echo
+            # was sent here.
+            sent: dict[int, set[str]] = {}
             while not self._stopping:
                 try:
                     req = _read_head(client)
@@ -1109,14 +1144,15 @@ class LiveProxy:
                     break
         finally:
             up.close()
-        return tls
+            self._untrack(tls)
+            with contextlib.suppress(OSError):
+                tls.close()
 
     # --- one request -----------------------------------------------------------------------------------
 
     def _respond(self, csock, status: int, obj: dict, keep: bool, reason: str = "") -> None:
         data = _dump_json(obj)
-        reason = reason or {200: "OK", 400: "Bad Request", 413: "Payload Too Large",
-                            502: "Bad Gateway"}.get(status, "Error")
+        reason = reason or {200: "OK", 400: "Bad Request", 502: "Bad Gateway"}.get(status, "Error")
         hdrs = [("Content-Type", "application/json"), ("Content-Length", str(len(data)))]
         if not keep:
             hdrs.append(("Connection", "close"))
@@ -1229,13 +1265,17 @@ class LiveProxy:
 
         vault = self._vault_for(headers)
         if vault is None:
-            if body or is_ws:  # something to mask, but whose secrets? Several projects are open: don't guess.
+            # Something to mask, but no vault to mask it with: several projects are open and the request
+            # can't be tied to one, or a project's vault could not be opened. Don't guess.
+            if body or is_ws:
                 self.stats.record_failed_closed()
-                done(status=502, error="failed closed: request can't be tied to a project (several open)")
+                done(status=502, error="failed closed: no usable project vault (several projects open, "
+                                       "or a project's vault could not be opened)")
                 self._respond(csock, 502, {"error": {
                     "type": "mpg_failed_closed",
-                    "message": "Co-Co Mellum Live did not forward this request: it can't tell which "
-                               "project it belongs to."}}, keep)
+                    "message": "Co-Co Mellum Live did not forward this request: it has no usable project "
+                               "vault for it (several projects open, or a project's vault could not be "
+                               "opened)."}}, keep)
                 return keep
             vault = _NULL_VAULT  # nothing goes up, so nothing may come back restored
         sent = sent_by_vault.setdefault(id(vault), set())
@@ -1262,7 +1302,7 @@ class LiveProxy:
             fwd.append(("Content-Length", str(len(out_body))))
         sent.update(placeholders)
         model_call = method == "POST" and path in MODEL_PATHS
-        self.stats.record_request(host, method, path, model_call, placeholders, len(placeholders))
+        self.stats.record_request(model_call, placeholders)
         entry.update(model_call=model_call, masked=len(placeholders),
                      placeholders=sorted(set(placeholders), key=_placeholder_key), req_bytes=len(out_body))
         self._save_body(rid, ".req.json" if is_json else ".req", out_body)
@@ -1302,8 +1342,12 @@ class LiveProxy:
             up.close()
             done(status=status, error=f"upstream mid-response: {type(e).__name__}: {e}"[:300])
             return False
+        except Exception as e:  # noqa: BLE001 - a bug (e.g. in the restorer): log the request, drop the connection
+            up.close()
+            done(status=status, error=f"gateway error mid-response: {type(e).__name__}: {e}"[:300])
+            return False
         done(status=status, resp_bytes=resp_bytes)
-        return keep and version == "HTTP/1.1"
+        return keep
 
     def _relay_response(self, csock, up: _Upstream, method: str, status: int, rstart: str, rheaders,
                         client_version: str, rid: str, sent: set[str], vault) -> int:
@@ -1418,6 +1462,7 @@ class LiveProxy:
         sides = {"c": (csock, creader), "u": (usock, ureader)}
         frags: dict[str, list | None] = {"c": None, "u": None}  # [opcode, [payloads], size]
         got_close = {"c": False, "u": False}
+        answer = {"id": None, "bytes": 0}  # body-log id of the latest client message and its .resp size
 
         def to_client(op: int, payload: bytes) -> None:
             csock.sendall(_ws_encode(op, payload, mask=False))
@@ -1450,17 +1495,28 @@ class LiveProxy:
                 self.stats.record_failed_closed()
                 raise _WSClose(1008, f"message could not be masked ({type(e).__name__})") from e
             rid = self._new_id()
+            answer.update(id=rid, bytes=0)
             sent.update(phs)
-            self.stats.record_request(host, "WS", path, model_call, phs, len(phs))
+            self.stats.record_request(model_call, phs)
             self._log(kind="ws", id=rid, host=host, method="WS", path=path, model_call=model_call,
                       masked=len(phs), placeholders=sorted(set(phs), key=_placeholder_key), req_bytes=len(data))
             self._save_body(rid, ".req.json", data)
             to_upstream(1, data)
 
+        def save_answer(msg: bytes) -> None:
+            # Appended to the .resp of the latest client message, as SSE "data:" lines (model_view parses
+            # those). Raw, before the restore: placeholders only.
+            if answer["id"] is None or answer["bytes"] >= MAX_LOGGED_RESP:
+                return
+            block = b"".join(b"data: " + line + b"\n" for line in msg.split(b"\n")) + b"\n"
+            answer["bytes"] += len(block)
+            self._append_body(answer["id"], ".resp", block)
+
         def from_upstream(op: int, msg: bytes) -> None:
             if op == 2:
                 to_client(2, msg)
                 return
+            save_answer(msg)
             try:
                 text = msg.decode("utf-8")
             except UnicodeDecodeError:

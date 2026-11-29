@@ -41,8 +41,8 @@ class ScanService(private val project: Project) {
                 CocoNotifications.info(project, "No text files to scan.")
                 return@run
             }
-            val results = scanFiles(root, files, indicator) ?: return@run
-            CocoNotifications.info(project, summary(results, files.size))
+            val scanned = scanFiles(root, files, indicator) ?: return@run
+            CocoNotifications.info(project, summary(scanned.results, scanned.skipped))
         }
     }
 
@@ -93,20 +93,26 @@ class ScanService(private val project: Project) {
 
     internal data class FileResult(val file: VirtualFile, val result: ScanResult)
 
+    /** [skipped]: files that were not scanned (not loadable as text, or changed during every attempt). */
+    private data class Scanned(val results: List<FileResult>, val skipped: List<VirtualFile>)
+
     /** Null when the scan was abandoned (project closed). Throws [ScannerException] on the first failure. */
-    private fun scanFiles(root: String, files: List<VirtualFile>, indicator: ProgressIndicator): List<FileResult>? {
+    private fun scanFiles(root: String, files: List<VirtualFile>, indicator: ProgressIndicator): Scanned? {
         val results = ArrayList<FileResult>()
+        val skipped = ArrayList<VirtualFile>()
         indicator.isIndeterminate = files.size == 1
         for ((i, file) in files.withIndex()) {
             indicator.checkCanceled()
             if (project.isDisposed) return null
             indicator.text2 = file.presentableUrl
             indicator.fraction = i.toDouble() / files.size
-            scanFile(root, file)?.let { results += FileResult(file, it) }
+            val result = scanFile(root, file)
+            if (result != null) results += FileResult(file, result) else skipped += file
         }
-        return results
+        return Scanned(results, skipped)
     }
 
+    /** Null when the file was not scanned: invalid, no text document, or changed during all [MAX_ATTEMPTS]. */
     private fun scanFile(root: String, file: VirtualFile): ScanResult? {
         repeat(MAX_ATTEMPTS) {
             val captured = runReadActionBlocking {
@@ -165,7 +171,18 @@ class ScanService(private val project: Project) {
             return out.toList()
         }
 
-        internal fun summary(r: List<FileResult>, scannedFiles: Int): String {
+        /** The balloon after a scan. Never says "no secrets" about a file in [skipped], which was not scanned. */
+        internal fun summary(r: List<FileResult>, skipped: List<VirtualFile>): String {
+            val notScanned = when (skipped.size) {
+                0 -> null
+                1 -> "${skipped[0].name} was not scanned: it changed during the scan or is not a text file. Scan it again."
+                else -> "${skipped.size} files were not scanned: they changed during the scan or are not text files. Scan them again."
+            }
+            if (r.isEmpty()) return notScanned ?: "No files scanned."
+            return if (notScanned == null) found(r) else "${found(r)}. $notScanned"
+        }
+
+        private fun found(r: List<FileResult>): String {
             val spans = r.flatMap { it.result.spans }
             val user = spans.count { it.source == SpanSource.USER }
             val known = spans.count { it.source == SpanSource.KNOWN }
@@ -174,12 +191,12 @@ class ScanService(private val project: Project) {
                 known.takeIf { it > 0 }?.let { "$it known from other files" },
             ).joinToString(", ").let { if (it.isEmpty()) "" else " ($it)" }
             fun secrets(n: Int) = if (n == 1) "1 secret" else "$n secrets"
-            if (scannedFiles == 1 && r.size == 1) {
+            if (r.size == 1) {
                 val name = r[0].file.name
                 return if (spans.isEmpty()) "$name: no secrets found" else "$name: ${secrets(spans.size)}$details"
             }
             val withSecrets = r.count { it.result.spans.isNotEmpty() }
-            val files = if (scannedFiles == 1) "1 file" else "$scannedFiles files"
+            val files = "${r.size} files"
             return if (spans.isEmpty()) "$files scanned: no secrets found"
             else "$files scanned: ${secrets(spans.size)} in $withSecrets ${if (withSecrets == 1) "file" else "files"}$details"
         }

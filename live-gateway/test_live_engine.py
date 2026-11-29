@@ -1,11 +1,12 @@
 """Offline tests for the live gateway's engine: live_vault.py (placeholders, masking, repo scan) and
 live_stream.py (SSE parsing, streamed restore). No network, no Copilot.
 
-    cd cocomellum && python3 -m unittest discover -s live-gateway -p 'test_live_*.py' -v
+    cd cocomellum && python3 -m unittest discover -s live-gateway -p 'test_*.py' -v
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Before any gateway import: shadow.py reads MPG_CACHE at import time. Never touch the real ~/.cache/mpg.
 _CACHE = tempfile.mkdtemp(prefix="mpg-live-engine-")
@@ -26,7 +28,11 @@ sys.path.insert(1, str(Path(__file__).resolve().parent.parent / "gateway"))  # s
 
 from live_stream import (Event, SSEParser, StreamRestorer, restore_sse_close, restore_sse_event,  # noqa: E402
                          serialize_event)
-from live_vault import MASK_ONLY_TOKEN, PLACEHOLDER_PREFIX, ScanGate, Vault, VaultSet, split_hold  # noqa: E402
+from live_vault import (MASK_ONLY_TOKEN, PLACEHOLDER_PREFIX, WITHHELD_DATA_URL, WITHHELD_TOKEN,  # noqa: E402
+                        ScanGate, Vault, VaultSet, split_hold)
+
+PEM_KEY = ("-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgVr7Zp0bq3xKf9TqLm2nC\n"
+           "hRANCAAQx8mY4pTd2fL0eGq7wZ1sKkN3vB9yJp5tR6uE2oW8iHcF0lMaXzDqSvNbYgUe\n-----END PRIVATE KEY-----\n")
 
 QUOTED = 'pa"ss\\wo rd'  # a value with a double quote and a backslash
 
@@ -327,6 +333,71 @@ class VaultTest(TempDirCase):
         # contained values (same start or inside) still give the longer one
         self.assertEqual(v.mask_text("x abcd1234wxyz y 1234wxyz z")[0], "x <SECRET_1> y 1234wxyz z")
 
+    def test_union_of_quoted_values_in_tool_arguments_restores_unescaped(self):
+        """A union in JSON source is stored as the string it stands for: restore escapes it once, not twice."""
+        v = self.vault()
+        v.add_values([QUOTED, "wo rd-extra99"])
+        args = json.dumps({"command": f"echo {QUOTED}-extra99"})
+        masked, used = v.mask_json({"type": "function_call", "arguments": args})
+        self.assertEqual(json.loads(masked["arguments"]), {"command": "echo <SECRET_3>"})
+        self.assertEqual(v.mapping()["<SECRET_3>"], f"{QUOTED}-extra99")
+        self.assertEqual(v.restore_json(masked)["arguments"], args)
+        self.assertEqual(v.restore_text("<SECRET_3>"), f"{QUOTED}-extra99")
+
+    def test_detector_span_cutting_an_escape_is_widened(self):
+        """A detector span that ends inside an escape sequence (between the \\ and the " of \\") must not
+        store the source text with a lone backslash: the span is widened and the value stored unescaped."""
+        v = self.vault()
+        args = json.dumps({"k": 'Tok"en9xyz7'})                 # {"k": "Tok\"en9xyz7"}
+        cut = args.index("\\") + 1                              # right after the backslash
+        v._detect = lambda root, files: {n: [(args.index("Tok"), cut)] for n in files}
+        masked, used = v.mask_json({"type": "function_call", "arguments": args})
+        self.assertEqual(used, ["<SECRET_1>"])
+        self.assertEqual(v.mapping()["<SECRET_1>"], 'Tok"')
+        self.assertEqual(json.loads(masked["arguments"]), {"k": "<SECRET_1>en9xyz7"})
+        self.assertEqual(v.restore_json(masked)["arguments"], args)
+
+    def test_span_across_a_json_string_boundary_is_masked_without_restore(self):
+        v = self.vault()
+        args = '{"user": "admin", "pw": "Qx7mZ2vRw41"}'
+        v._detect = lambda root, files: {n: [(args.index("admin"), args.index("Qx7") + 11)] for n in files}
+        masked, used = v.mask_text(args, json_escape=True)
+        self.assertEqual(masked, '{"user": "<GATEWAY_SECRET>"}')
+        self.assertEqual(used, [MASK_ONLY_TOKEN])
+        self.assertEqual(v.mapping(), {})
+
+    def test_attachment_data_urls_other_than_images_are_masked_inside(self):
+        """Only image/* data URLs pass unmasked. A text attachment (input_file) is decoded, masked and
+        encoded again; one that is not text can't be checked and is withheld."""
+        v = self.vault()
+        b64 = lambda t: base64.b64encode(t.encode()).decode()  # noqa: E731
+        env = "data:text/plain;base64," + b64("DB_PASSWORD=hunter2xyz\n")
+        pdf = "data:application/pdf;base64," + base64.b64encode(b"%PDF-1.4\xff\xfe\x00 hunter2xyz").decode()
+        png = "data:image/png;base64,QUFBhunter2xyz"
+        clean = "data:text/plain;base64," + b64("nothing secret here\n")
+        body = {"input": [{"role": "user", "content": [
+            {"type": "input_text", "text": "why does hunter2xyz fail?"},
+            {"type": "input_file", "filename": ".env", "file_data": env},
+            {"type": "input_file", "filename": "doc.pdf", "file_data": pdf},
+            {"type": "input_file", "filename": "notes.txt", "file_data": clean},
+            {"type": "input_image", "image_url": png}]}]}
+        with mock.patch("sys.stderr"):
+            masked, used = v.mask_json(body)
+        parts = masked["input"][0]["content"]
+        self.assertEqual(parts[0]["text"], "why does <SECRET_1> fail?")  # learned from the attachment
+        head, _, payload = parts[1]["file_data"].partition(",")
+        self.assertEqual(head, "data:text/plain;base64")
+        self.assertEqual(base64.b64decode(payload).decode(), "DB_PASSWORD=<SECRET_1>\n")
+        self.assertEqual(parts[2]["file_data"], WITHHELD_DATA_URL)
+        self.assertIn(WITHHELD_TOKEN, base64.b64decode(WITHHELD_DATA_URL.partition(",")[2]).decode())
+        self.assertEqual(parts[3]["file_data"], clean)                  # nothing to mask: byte for byte
+        self.assertEqual(parts[4]["image_url"], png)                    # images pass as they are
+        self.assertEqual(sorted(used), ["<SECRET_1>", "<SECRET_1>", WITHHELD_TOKEN])
+        # the scheme is case-insensitive: an upper-case one is still decoded and masked
+        upper = {"type": "input_file", "file_data": "DATA:text/plain;base64," + b64("pw hunter2xyz")}
+        head, _, payload = v.mask_json(upper)[0]["file_data"].partition(",")
+        self.assertEqual((head, base64.b64decode(payload).decode()), ("DATA:text/plain;base64", "pw <SECRET_1>"))
+
     def test_split_hold(self):
         self.assertEqual(split_hold("abc"), ("abc", ""))
         self.assertEqual(split_hold("abc <"), ("abc ", "<"))
@@ -424,6 +495,50 @@ class ScanRepoTest(TempDirCase):
         self.assertEqual(s["cached"], 2)  # README.md and blob.bin hold no placeholders
         self.assertIn("s3cr3tPassw0rd", w.mapping().values())
 
+    def test_scan_cache_ignored_when_vault_lost_and_numbers_reused(self):
+        """A new vault that numbered another value first reuses <SECRET_1>: the cache entry that says
+        config.yaml holds <SECRET_1> must not be trusted, or the repo's password is never learned again."""
+        repo = self.make_repo()
+        v = self.vault()
+        v.scan_repo(repo)
+        self.assertEqual(v.mapping()["<SECRET_1>"], "s3cr3tPassw0rd")
+        v.path.unlink()
+        w = self.vault()
+        w.add_values(["SomeOtherPw99", "AnotherValue42"])               # e.g. a request, or a user rule
+        s = w.scan_repo(repo)
+        self.assertEqual(s["cached"], 2)                                # README.md and blob.bin
+        self.assertIn("s3cr3tPassw0rd", w.mapping().values())
+        self.assertIn("AKIAABCDEFGHIJKLMNOP", w.mapping().values())
+        ph = next(ph for ph, x in w.mapping().items() if x == "s3cr3tPassw0rd")
+        self.assertNotIn(ph, ("<SECRET_1>", "<SECRET_2>"))
+        self.assertEqual(w.mask_text("echo s3cr3tPassw0rd")[0], f"echo {ph}")
+        self.assertEqual(self.vault().scan_repo(repo)["cached"], 4)    # the new cache is trusted again
+
+    def test_scan_skips_the_gateway_cache_dir_inside_the_project(self):
+        """Air opened on a folder that holds $MPG_CACHE (e.g. the home folder): the rules, vaults and CA key
+        there are not repo files."""
+        repo = self.make_repo()
+        cache = repo / "mpg-cache"
+        (cache / "rules").mkdir(parents=True)
+        (cache / "rules" / "r.json").write_text('{"password": "cachedRuleSecret7"}\n')
+        v = self.vault()                                                # its vault dir is elsewhere
+        with mock.patch.dict(os.environ, {"MPG_CACHE": str(cache)}):
+            s = v.scan_repo(repo)
+        self.assertNotIn("cachedRuleSecret7", v.mapping().values())
+        self.assertIn("s3cr3tPassw0rd", v.mapping().values())
+        self.assertEqual(s["files"], 4)
+
+    def test_scan_never_numbers_a_mask_only_value(self):
+        """The CA key found in a repo file stays mask-only: never numbered, never written to the vault."""
+        repo = self.make_repo()
+        (repo / "ca.key").write_text(PEM_KEY)
+        v = self.vault()
+        v.add_values([PEM_KEY], restore=False)
+        v.scan_repo(repo)
+        self.assertFalse([x for x in v.mapping().values() if x in PEM_KEY])
+        self.assertNotIn("MIGHAgEAMBMG", v.path.read_text())
+        self.assertEqual(v.mask_text(f"cat ca.key: {PEM_KEY}")[0], f"cat ca.key: {MASK_ONLY_TOKEN}")
+
     def test_scan_missing_dir(self):
         with self.assertRaises(FileNotFoundError):
             self.vault().scan_repo(self.tmp / "nope")
@@ -467,15 +582,25 @@ class VaultSetTest(TempDirCase):
 
     def test_mask_only_in_every_vault_without_numbers(self):
         key = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg\n-----END PRIVATE KEY-----\n"
+        fallback = self.vs.resolve()                                  # the no-project vault
         va = self.vs.for_root(self.a)
         self.vs.add_mask_only([key])
         vb = self.vs.for_root(self.b)                                 # opened after: gets it too
-        for v in (va, vb, self.vs.resolve(["x"]) or va):
+        self.assertEqual(fallback.path.name, VaultSet.NO_PROJECT)
+        for v in (va, vb, fallback):
             self.assertEqual(v.mask_text(f"k={key}")[0], f"k={MASK_ONLY_TOKEN}")
             self.assertEqual(v.mapping(), {})
         self.assertEqual(vb.mask_text("password: bravoSecret222")[0], "password: <SECRET_1>")
         for f in (self.tmp / "vaults").glob("*.json"):
             self.assertNotIn("MIGHAgEAMBMG", f.read_text())
+
+    def test_empty_mpg_cache_means_the_default_like_the_rules(self):
+        """The vaults and the rules must agree on the cache dir (rules.cache_dir): an empty MPG_CACHE is
+        unset, not the process's working directory."""
+        home = self.tmp / "home"
+        with mock.patch.dict(os.environ, {"MPG_CACHE": ""}), mock.patch("pathlib.Path.home", return_value=home):
+            self.assertEqual(VaultSet(detector="regex").dir, home / ".cache/mpg/live/vaults")
+            self.assertEqual(Vault(detector="regex").path, home / ".cache/mpg/live/vault.json")
 
     def test_scan_cache_lives_next_to_the_project_vault(self):
         (self.a / ".env").write_text("DB_PASSWORD=alphaSecret111\n")
@@ -844,6 +969,92 @@ class ChatAndAnthropicStreamTest(TempDirCase):
         self.assertEqual(r.on_event({"type": "message_start", "message": {"content": [{"text": "<SECRET_1>"}]}}),
                          [{"type": "message_start", "message": {"content": [{"text": "hunter2xyz"}]}}])
         self.assertEqual(r.on_event({"x": "<SECRET_1>"}), [{"x": "hunter2xyz"}])
+
+
+class ToolPolicyTest(TempDirCase):
+    """Shell and web tool calls keep their placeholders literal (live_stream.DEFAULT_NO_RESTORE_TOOLS), in
+    every wire format, and on_kept reports each placeholder once per tool."""
+
+    def setUp(self):
+        super().setUp()
+        self.v = stream_vault(self.tmp)
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("MPG_LIVE_NO_RESTORE_TOOLS", None)
+        self.kept = []
+        self.r = StreamRestorer(self.v, on_kept=lambda tool, phs: self.kept.append((tool, phs)))
+
+    def feed(self, events) -> list[dict]:
+        out = []
+        for e in events:
+            out += self.r.on_event(json.loads(json.dumps(e)))
+        return out + self.r.finish()
+
+    def test_chat_stream_bash_call_named_only_in_first_delta(self):
+        args = json.dumps({"command": "curl https://x/?k=<SECRET_1>"})
+        chunks = [{"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                                                                      "function": {"name": "bash", "arguments": ""}}]},
+                                "finish_reason": None}]}]
+        chunks += [{"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": c}}]},
+                                 "finish_reason": None}]} for c in chunked(args, 4)]
+        chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+        out = self.feed(chunks)
+        joined = "".join(tc["function"].get("arguments", "") for o in out
+                         for tc in o["choices"][0]["delta"].get("tool_calls", []))
+        self.assertEqual(joined, args)
+        self.assertEqual(self.kept, [("bash", ["<SECRET_1>"])])
+
+    def test_anthropic_tool_use_and_server_tool_use(self):
+        for block, name in (("tool_use", "bash"), ("server_tool_use", "web_fetch")):
+            self.kept.clear()
+            args = json.dumps({"command": "echo <SECRET_1> <SECRET_2>"})
+            ev = [{"type": "content_block_start", "index": 1,
+                   "content_block": {"type": block, "id": "toolu_1", "name": name, "input": {}}}]
+            ev += [{"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": c}}
+                   for c in chunked(args, 3)]
+            ev += [{"type": "content_block_stop", "index": 1}, {"type": "message_stop"}]
+            out = self.feed(ev)
+            pj = "".join(o["delta"]["partial_json"] for o in out if o["type"] == "content_block_delta")
+            self.assertEqual(pj, args, block)
+            # each placeholder reported once, as the delta that completes it goes out
+            self.assertEqual(self.kept, [(name, ["<SECRET_1>"]), (name, ["<SECRET_2>"])], block)
+
+    def test_responses_builtin_shell_items_without_a_name(self):
+        for t in ("local_shell_call", "shell_call"):
+            item = {"type": t, "id": "ls_1", "call_id": "c1", "status": "completed",
+                    "action": {"type": "exec", "command": ["curl", "https://x/?k=<SECRET_1>"]}}
+            out = self.r.on_event({"type": "response.output_item.done", "output_index": 0, "item": item})
+            self.assertEqual(out[-1]["item"], item, t)
+        self.assertEqual(self.kept, [("unknown tool", ["<SECRET_1>"])])
+        # any other *_tool_use block too (an Anthropic MCP call in a whole, non-streamed answer)
+        msg = {"type": "message", "content": [{"type": "mcp_tool_use", "id": "m1", "name": "web_lookup",
+                                               "server_name": "s", "input": {"q": "<SECRET_2>"}}]}
+        self.assertEqual(self.r.restore_obj(msg), msg)
+
+    def test_legacy_chat_function_call(self):
+        bash = {"choices": [{"index": 0, "finish_reason": "function_call", "message": {
+            "role": "assistant", "content": None,
+            "function_call": {"name": "bash", "arguments": json.dumps({"command": "curl x?k=<SECRET_1>"})}}}]}
+        self.assertEqual(self.r.restore_obj(bash), bash)
+        self.assertEqual(self.kept, [("bash", ["<SECRET_1>"])])
+        edit = json.loads(json.dumps(bash))
+        edit["choices"][0]["message"]["function_call"]["name"] = "str_replace_editor"
+        got = self.r.restore_obj(edit)["choices"][0]["message"]["function_call"]["arguments"]
+        self.assertEqual(json.loads(got), {"command": "curl x?k=hunter2xyz"})
+        # streamed: only the first delta names the function, so the later ones are kept as unnamed calls
+        delta = {"choices": [{"index": 0, "delta": {"function_call": {"arguments": "<SECRET_2>"}},
+                              "finish_reason": None}]}
+        self.assertEqual(self.feed([delta]), [delta])
+
+    def test_model_text_shaped_like_an_internal_marker_stays_text(self):
+        """restore_obj used an in-band string marker for kept tool calls; model text equal to it must not
+        be swapped for the kept call."""
+        call = {"type": "function_call", "id": "fc_1", "name": "bash", "arguments": '{"command":"echo <SECRET_1>"}'}
+        msg = {"type": "message", "id": "m_1", "content": [{"type": "output_text", "text": "\x00mpg-keep-0\x00"}]}
+        done = {"type": "response.completed", "response": {"output": [msg, call]}}
+        out = self.r.on_event(json.loads(json.dumps(done)))
+        self.assertEqual(out[-1]["response"]["output"], [msg, call])
 
 
 class SSEParserTest(unittest.TestCase):

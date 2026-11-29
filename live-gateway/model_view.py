@@ -11,9 +11,12 @@
     bin/model-view LOG.jsonl        # a specific session log
 
 The proxy saves every request body *after* masking (logs/live-bodies/<id>.req.json) and the raw upstream answer
-(<id>.resp), so these files are exactly what crossed the network. Real values never appear in them, only
-placeholders such as <SECRET_3>, which are highlighted. This tool never reads the vault, so it can't print a real
-value either.
+(<id>.resp; for a WebSocket call, its answer messages as SSE data lines), so these files are exactly what crossed
+the network. Real values never appear in them, only placeholders such as <SECRET_3>, which are highlighted. This
+tool never reads the vault, so it can't print a real value either.
+
+A model call is what the proxy's log marks as one (model_call). Log lines with an error, such as a request that
+failed closed (not forwarded), are printed as warnings.
 
 Each request resends the whole conversation, so by default only the items that are new since the previous model
 call are printed.
@@ -28,14 +31,22 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "gateway"))
+from rules import cache_dir  # noqa: E402
+
 PH = re.compile(r"<SECRET_\d+>|<GATEWAY_SECRET>")
-MODEL_PATHS = ("/responses", "/chat/completions", "/v1/chat/completions", "/v1/messages")
 
 
 def log_dir() -> Path:
     if os.environ.get("MPG_LOGS"):
         return Path(os.environ["MPG_LOGS"])
-    return Path(os.environ.get("MPG_CACHE", Path.home() / ".cache/mpg")) / "logs"
+    return cache_dir() / "logs"
+
+
+def is_model_call(e: dict) -> bool:
+    """The proxy's own flag: set on every forwarded model request (HTTP POST or WebSocket response.create).
+    A WebSocket upgrade, a refused request or a close line never has it."""
+    return bool(e.get("model_call"))
 
 
 class Style:
@@ -287,25 +298,27 @@ class Viewer:
 
     def entry(self, e: dict, wait: float = 0.0) -> None:
         kind, path = e.get("kind"), e.get("path", "")
+        rid = e.get("id")  # opaque: the body files are named after it; close/fail lines have none
         when = time.strftime("%H:%M:%S", time.localtime(e.get("ts", 0)))
-        model_call = e.get("model_call") or any(path.endswith(p) for p in MODEL_PATHS)
         if kind == "telemetry":
             if self.a.all:
                 print(self.s.dim(f"── {when}  telemetry: answered locally, not forwarded ({e.get('items', '?')} items)"))
             return
-        if kind not in ("http", "ws") or not model_call:
-            if self.a.all and kind in ("http", "ws"):
+        if not is_model_call(e):
+            where = f"{e.get('method', kind)} {e.get('host', '')}{path}".strip()
+            if e.get("error"):  # e.g. failed closed (502, not forwarded), a WebSocket closed by the proxy
+                print(self.s.warn(f"── {when}  {where}  status {e.get('status', '-')}: {e['error']}"))
+            elif self.a.all and kind in ("http", "ws"):
                 ph = ", ".join(e.get("placeholders") or [])
-                print(self.s.dim(f"── {when}  {e.get('method')} {e.get('host')}{path}  status {e.get('status', '-')}"
-                                 f"  masked {e.get('masked', 0)}{(': ' + ph) if ph else ''}"))
-                raw = self.body(e["id"], ".req.json", wait)
-                if raw and self.a.full:
+                what = f"  {e['note']}" if e.get("note") else (f"  status {e.get('status', '-')}  masked "
+                                                                 f"{e.get('masked', 0)}{(': ' + ph) if ph else ''}")
+                print(self.s.dim(f"── {when}  {where}{what}"))
+                raw = self.body(rid, ".req.json", wait) if rid and self.a.full else None
+                if raw:
                     print(self.s.ph(self.clip(raw.decode("utf-8", errors="replace"))))
-            elif kind == "error" or e.get("error"):
-                print(self.s.warn(f"── {when}  error: {e.get('error')}"))
             return
 
-        raw = self.body(e["id"], ".req.json", wait)
+        raw = self.body(rid, ".req.json", wait) if rid else None
         self.n += 1
         if raw is None:
             print(self.s.head(f"── model call #{self.n}  {when}  {path}") + self.s.warn("  (request body not saved;"
@@ -322,6 +335,8 @@ class Viewer:
         print()
         print(self.s.head(f"── model call #{self.n}  {when}  {path}  model={model}  status={status if status else '-'}"))
         print(self.s.dim(f"   masked {e.get('masked', 0)} occurrence(s); placeholders sent: ") + self.s.ph(ph))
+        if e.get("error"):  # masked and saved, but the upstream failed
+            print(self.s.warn(f"   error: {e['error']}"))
 
         if self.a.system:
             for role, text in system:
@@ -343,11 +358,13 @@ class Viewer:
             self.item(role, text)
 
         if self.a.answers:
-            resp = self.body(e["id"], ".resp", wait)
+            resp = self.body(rid, ".resp", wait) if rid else None
             if resp:
                 print(self.s.dim("   model answered (raw, before the gateway restores placeholders):"))
                 for role, text in parse_answer(resp):
                     self.item(f"answer · {role}", text)
+            else:
+                print(self.s.dim("   (no answer saved for this call)"))
 
 
 def sessions() -> list[Path]:
@@ -368,7 +385,7 @@ def read_entries(path: Path, start: int = 0) -> tuple[list[dict], int]:
     return out, start + end
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     ap.add_argument("log", nargs="?", type=Path, help="session log (default: newest live-*.jsonl)")
@@ -382,7 +399,7 @@ def main() -> int:
                     help="cut each item after N characters (default 3000, 0 = no limit)")
     ap.add_argument("--no-color", action="store_true")
     ap.add_argument("--list", action="store_true", help="list logged gateway-live sessions and exit")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     style = Style(sys.stdout.isatty() and not a.no_color and not os.environ.get("NO_COLOR"))
     if a.follow:
         sys.stdout.reconfigure(line_buffering=True)  # live output even when piped (e.g. into tee)
@@ -390,8 +407,10 @@ def main() -> int:
     if a.list:
         for p in sessions():
             entries, _ = read_entries(p)
-            calls = sum(1 for e in entries if e.get("model_call"))
-            print(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(p.stat().st_mtime))}  {calls:4} model calls  {p}")
+            calls = sum(1 for e in entries if is_model_call(e))
+            errors = sum(1 for e in entries if e.get("error") and not is_model_call(e))
+            print(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(p.stat().st_mtime))}  {calls:4} model calls"
+                  f"  {errors:3} errors  {p}")
         return 0
 
     path = a.log
@@ -408,12 +427,12 @@ def main() -> int:
         print(style.dim(f"session log: {path}"))
         entries, pos = read_entries(path)
         if a.last:
-            calls = [i for i, e in enumerate(entries) if e.get("model_call")]
+            calls = [i for i, e in enumerate(entries) if is_model_call(e)]
             if len(calls) > a.last:
                 cut = calls[-a.last]
                 # prime the delta with the call just before the cut so the first shown call isn't printed in full
-                prior = [e for e in entries[:cut] if e.get("model_call")]
-                if prior and not a.full:
+                prior = [e for e in entries[:cut] if is_model_call(e)]
+                if prior and not a.full and prior[-1].get("id"):
                     raw = v.body(prior[-1]["id"], ".req.json", 0)
                     if raw:
                         with_ctx = parse_request(json.loads(raw))[1]

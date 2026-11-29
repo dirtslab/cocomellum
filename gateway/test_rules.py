@@ -1,6 +1,6 @@
 """Tests for gateway/rules.py (per-project user rules shared by the IDE plugin and both gateways).
 
-    python3 -m unittest discover -s gateway -p 'test_rules.py' -v
+    cd gateway && python3 -m unittest test_rules -v
 """
 
 import json
@@ -56,6 +56,10 @@ class TestNaming(RulesTestCase):
 
     def test_root_name(self):
         self.assertTrue(rules.rules_path("/").name.startswith("root-"))
+
+    def test_empty_mpg_cache_means_the_default(self):
+        os.environ["MPG_CACHE"] = ""
+        self.assertEqual(rules.cache_dir(), Path.home() / ".cache/mpg")
 
 
 class TestValidationAndHints(RulesTestCase):
@@ -134,10 +138,8 @@ class TestApply(RulesTestCase):
         out = r.apply(text, [(pw, pw + 7)])
         h1 = text.index("db-internal.corp")
         h2 = text.index("db-internal.corp", h1 + 1)
-        # the password span touches the hostname occurrence (…pw12345@db-…): not touching, separate spans
-        self.assertIn((h1, h1 + 16), out)
-        self.assertIn((pw, pw + 7), out)
-        self.assertIn((h2, h2 + 16), out)
+        # the password span and the second hostname are separated by "@" (…pw12345@db-…): not merged
+        self.assertEqual(out, [(h1, h1 + 16), (pw, pw + 7), (h2, h2 + 16)])
 
     def test_longest_secret_wins_inside_union(self):
         r = self.r()
@@ -233,6 +235,30 @@ class TestFile(RulesTestCase):
         path.write_text("{not json")
         with self.assertRaises(ValueError):
             self.r().apply("text", [])
+
+    def write_rules(self, data):
+        path = rules.rules_path(self.project)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data))
+
+    def test_malformed_lists_fail_closed(self):
+        for data in ({"version": 1, "secrets": "abcd"},                       # not a list: not 4 secrets a/b/c/d
+                     {"version": 1, "not_secrets": {"sha256": "x"}},
+                     {"version": 2, "secrets": ["valid-secret"]},             # a format this gateway can't read
+                     {"version": 1, "secrets": ["ab"]},                       # too short: would mask half the file
+                     {"version": 1, "secrets": ["two\nlines"]},
+                     {"version": 1, "secrets": ["<SECRET_3>"]},
+                     {"version": 1, "secrets": [42]}):
+            with self.subTest(data=data):
+                self.write_rules(data)
+                rules.Rules._instances.clear()
+                with self.assertRaises(ValueError) as cm:
+                    self.r().apply("text", [])
+                self.assertNotIn("two\nlines", str(cm.exception))
+
+    def test_file_without_version_is_read_as_version_1(self):
+        self.write_rules({"secrets": ["valid-secret"], "not_secrets": []})
+        self.assertEqual(self.r().secrets, ["valid-secret"])
 
     def test_concurrent_writers_lose_nothing(self):
         n = 25

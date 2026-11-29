@@ -47,12 +47,15 @@ class PopupOffsetRecorder : EditorMouseListener {
     }
 }
 
-/** The highlight an editor action acts on: under the right-click in the popup, else at the caret. */
-data class SecretTarget(val editor: Editor, val highlighter: RangeHighlighter, val info: SecretInfo) {
+/** The highlight an editor action acts on: under the right-click in the popup, else at the caret ([offset]). */
+data class SecretTarget(val editor: Editor, val highlighter: RangeHighlighter, val info: SecretInfo, val offset: Int) {
+    /** [offset] lies inside the highlight, not on one of its two edges. */
+    val strictlyInside: Boolean get() = offset > highlighter.startOffset && offset < highlighter.endOffset
+
     companion object {
         fun at(project: Project, editor: Editor, offset: Int): SecretTarget? {
             val h = SecretHighlightService.getInstance(project).highlightAt(editor.document, offset) ?: return null
-            return SecretTarget(editor, h, h.getUserData(SecretInfo.KEY) ?: return null)
+            return SecretTarget(editor, h, h.getUserData(SecretInfo.KEY) ?: return null, offset)
         }
 
         fun from(e: AnActionEvent): SecretTarget? {

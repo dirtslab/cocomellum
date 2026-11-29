@@ -16,9 +16,8 @@ import java.io.Writer
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
@@ -44,12 +43,15 @@ data class BridgeConfig(
  * The long-lived `python gateway/ide_bridge.py` child process, speaking JSON lines over stdio.
  *
  * Started lazily on the first request, restarted on the next request after it dies, killed on [dispose]
- * or [restart] (settings changed). Requests may come from any thread; responses are matched by id.
- * The configuration is read at every start, so new settings apply after [restart].
+ * or [restart] (settings changed). The configuration is read at every start, so new settings apply after [restart].
+ * The first request to every new process is a `hello` handshake: a bridge that speaks another protocol, or lacks the
+ * configured detector, is stopped and every request fails with a [ScannerException.Kind.BAD_SETUP] message.
  *
- * Requests are written by one writer thread per process, never under [lock]: the bridge reads stdin only between
- * requests, so a big request can block in write() while it works on another one. The timeout, [restart] and
- * [dispose] then still get the lock and kill the process, which makes the blocked write fail.
+ * Requests may come from any thread. The bridge handles them one at a time, so one writer thread sends them in
+ * order and sends the next only once the bridge has answered the previous one. A request's timeout starts when it
+ * is sent, so time spent waiting behind a slow scan never counts against it. Nothing is written under [lock]: a
+ * write can block on a full pipe, and the timeout, [restart] and [dispose] must still get the lock and kill the
+ * process, which makes the blocked write fail.
  */
 class BridgeProcess(private val configProvider: () -> BridgeConfig) : SecretScanner, Disposable {
     private val log = logger<BridgeProcess>()
@@ -57,23 +59,40 @@ class BridgeProcess(private val configProvider: () -> BridgeConfig) : SecretScan
     private val lock = Any()
 
     private var running: Running? = null
+    private var disposed = false
 
-    /** One bridge process and the requests waiting for its answers. */
+    /** Sends the requests one by one ([send]). Its thread ends when idle and comes back with the next request. */
+    private val writer = ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS, LinkedBlockingQueue()) {
+        Thread(it, "Co-Co Mellum bridge writer").apply { isDaemon = true }
+    }
+
+    /** One bridge process and the request it is working on. */
     private class Running(val process: Process, val writer: Writer, val config: BridgeConfig) {
         val pending = ConcurrentHashMap<Long, CompletableFuture<JsonObject>>()
-        val writes: ExecutorService = Executors.newSingleThreadExecutor { Thread(it, "Co-Co Mellum bridge writer").apply { isDaemon = true } }
+
+        /** The hello handshake passed (writer thread only). */
+        var checked = false
 
         fun failPending(e: ScannerException) {
             for (id in pending.keys.toList()) pending.remove(id)?.completeExceptionally(e)
         }
 
-        /** Ends the process. Never waits on the writer: a write blocked on the pipe fails once the child is gone. */
+        /** Ends the process. A write blocked on the pipe fails once the child is gone. */
         fun kill() {
             process.destroy()
             if (!runCatching { process.waitFor(1, TimeUnit.SECONDS) }.getOrDefault(false)) process.destroyForcibly()
-            runCatching { writes.execute { runCatching { writer.close() } } } // after a blocked write gave up
-            writes.shutdown()
         }
+    }
+
+    /** A request: queued until the bridge is free, then sent to [sentTo] at [sentAt] (System.nanoTime). */
+    private class Call(val id: Long, val line: String) {
+        val answer = CompletableFuture<JsonObject>()
+
+        @Volatile
+        var sentAt = 0L
+
+        @Volatile
+        var sentTo: Running? = null
     }
 
     // --- SecretScanner -------------------------------------------------------------------------------
@@ -125,49 +144,125 @@ class BridgeProcess(private val configProvider: () -> BridgeConfig) : SecretScan
     /** Stops the current process; the next request starts a new one with the current settings. */
     fun restart() = synchronized(lock) { stopLocked("bridge restarted") }
 
-    override fun dispose() = restart()
+    override fun dispose() = synchronized(lock) {
+        disposed = true
+        stopLocked("the IDE is shutting down")
+    }
 
     private fun request(fields: Map<String, String>, scan: Boolean = false): JsonObject {
         val id = ids.incrementAndGet()
-        val future = CompletableFuture<JsonObject>()
-        val r = synchronized(lock) { ensureRunningLocked().also { it.pending[id] = future } }
-        val line = encodeRequest(id, fields) + "\n"
-        try {
-            r.writes.execute {
-                try {
-                    r.writer.write(line)
-                    r.writer.flush()
-                } catch (e: Exception) {
-                    r.pending.remove(id)?.completeExceptionally(
-                        ScannerException("Could not send the request to the bridge: ${e.message}", ScannerException.Kind.BRIDGE_CRASHED, e)
-                    )
-                    synchronized(lock) { if (running === r) stopLocked("write failed") }
-                }
-            }
-        } catch (e: RejectedExecutionException) {
-            r.pending.remove(id)
-            throw ScannerException("The bridge was stopped before the request was sent.", ScannerException.Kind.BRIDGE_CRASHED, e)
-        }
-        val timeoutMs = if (scan) r.config.scanTimeoutMs else r.config.requestTimeoutMs
-        val response = await(r, id, future, timeoutMs)
+        val call = Call(id, encodeRequest(id, fields) + "\n")
+        writer.execute { send(call) }
+        val response = await(call, scan)
         if (response.get("ok")?.asBoolean != true) {
             throw ScannerException(response.get("error")?.asString ?: "bridge error", ScannerException.Kind.BRIDGE_ERROR)
         }
         return response
     }
 
-    /** Waits for the answer, honouring progress cancellation when called from a background task. */
-    private fun await(r: Running, id: Long, future: CompletableFuture<JsonObject>, timeoutMs: Long): JsonObject {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    /**
+     * On the writer thread: starts the bridge if needed, sends [call] and waits until it is answered or given up.
+     * Every failure completes [Call.answer]: the caller has no timeout while its request is still unsent.
+     */
+    private fun send(call: Call) {
+        try {
+            val r = synchronized(lock) {
+                if (call.answer.isDone) return // given up while it was queued
+                ensureRunningLocked()
+            }
+            if (!r.checked) {
+                val problem = handshake(r)
+                if (problem != null) {
+                    synchronized(lock) { if (running === r) stopLocked("handshake failed") }
+                    call.answer.completeExceptionally(problem)
+                    return
+                }
+                r.checked = true
+            }
+            if (transmit(r, call)) runCatching { call.answer.join() }
+        } catch (e: Exception) {
+            call.answer.completeExceptionally(
+                e as? ScannerException ?: ScannerException("Could not start the bridge: ${e.message}", ScannerException.Kind.BRIDGE_CRASHED, e)
+            )
+        }
+    }
+
+    /** Writes [call] to [r]. False if it was not sent: given up meanwhile, or failed (then [Call.answer] says why). */
+    private fun transmit(r: Running, call: Call): Boolean {
+        synchronized(lock) {
+            if (call.answer.isDone) return false
+            if (running !== r) {
+                call.answer.completeExceptionally(ScannerException("The bridge was stopped before the request was sent.", ScannerException.Kind.BRIDGE_CRASHED))
+                return false
+            }
+            r.pending[call.id] = call.answer
+            call.sentAt = System.nanoTime()
+            call.sentTo = r
+        }
+        try {
+            r.writer.write(call.line)
+            r.writer.flush()
+            return true
+        } catch (e: Exception) {
+            call.answer.completeExceptionally(
+                ScannerException("Could not send the request to the bridge: ${e.message}", ScannerException.Kind.BRIDGE_CRASHED, e)
+            )
+            synchronized(lock) { if (running === r) stopLocked("write failed") }
+            return false
+        }
+    }
+
+    /**
+     * The first request to a new bridge: it must speak [PROTOCOL] and have the configured detector, so a wrong
+     * checkout or a misspelled detector gets a clear message instead of odd failures later. Null when all is well.
+     */
+    private fun handshake(r: Running): ScannerException? {
+        val id = ids.incrementAndGet()
+        val call = Call(id, encodeRequest(id, mapOf("op" to "hello")) + "\n")
+        transmit(r, call)
+        val answer = try {
+            call.answer.get(r.config.requestTimeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            return ScannerException("The bridge did not answer within ${r.config.requestTimeoutMs / 1000} s (it was restarted).", ScannerException.Kind.TIMEOUT)
+        } catch (e: java.util.concurrent.ExecutionException) {
+            return e.cause as? ScannerException ?: ScannerException(e.cause?.message ?: "bridge failed", ScannerException.Kind.BRIDGE_CRASHED, e.cause)
+        } finally {
+            r.pending.remove(id)
+        }
+        val protocol = runCatching { answer.get("protocol")?.asInt }.getOrNull()
+        if (answer.get("ok")?.asBoolean != true || protocol != PROTOCOL) {
+            return ScannerException(
+                "${r.config.script} speaks bridge protocol ${protocol ?: "?"}, but this plugin needs $PROTOCOL. " +
+                    "Use the plugin built from the same Co-Co Mellum checkout.",
+                ScannerException.Kind.BAD_SETUP,
+            )
+        }
+        val detector = runCatching { answer.get("detector")?.asString }.getOrNull()
+        val detectors = runCatching { answer.getAsJsonArray("detectors")?.map { it.asString } }.getOrNull().orEmpty()
+        if (detector !in detectors) {
+            return ScannerException(
+                "Unknown detector \"$detector\". The bridge has: ${detectors.joinToString(", ")}. Change it in Settings | Tools | Co-Co Mellum.",
+                ScannerException.Kind.BAD_SETUP,
+            )
+        }
+        return null
+    }
+
+    /**
+     * Waits for the answer, honouring progress cancellation when called from a background task. The timeout only
+     * runs once the request was sent, i.e. once the bridge has answered every request before it.
+     */
+    private fun await(call: Call, scan: Boolean): JsonObject {
         try {
             while (true) {
                 try {
-                    return future.get(100, TimeUnit.MILLISECONDS)
+                    return call.answer.get(100, TimeUnit.MILLISECONDS)
                 } catch (_: TimeoutException) {
                     if (ApplicationManager.getApplication() != null) ProgressManager.checkCanceled()
-                    if (System.nanoTime() > deadline) {
-                        // The bridge handles requests one at a time: a stuck request blocks all later ones,
-                        // so kill it and let the next request start a fresh process.
+                    val r = call.sentTo ?: continue // still queued: the bridge is busy with earlier requests
+                    val timeoutMs = if (scan) r.config.scanTimeoutMs else r.config.requestTimeoutMs
+                    if (System.nanoTime() - call.sentAt > TimeUnit.MILLISECONDS.toNanos(timeoutMs)) {
+                        // The bridge is stuck on this very request: kill it, the next request starts a fresh process.
                         synchronized(lock) { if (running === r) stopLocked("request timed out") }
                         throw ScannerException(
                             "The bridge did not answer within ${timeoutMs / 1000} s (it was restarted).",
@@ -180,13 +275,19 @@ class BridgeProcess(private val configProvider: () -> BridgeConfig) : SecretScan
             val cause = e.cause
             throw cause as? ScannerException ?: ScannerException(cause?.message ?: "bridge failed", ScannerException.Kind.BRIDGE_CRASHED, cause)
         } finally {
-            r.pending.remove(id)
+            if (call.answer.cancel(false)) {
+                // Given up (cancelled, interrupted) before the answer. A bridge already working on it would go on
+                // (spending Mellum2 quota) and hold up every later request: stop it.
+                synchronized(lock) { call.sentTo?.let { if (running === it) stopLocked("request cancelled") } }
+            }
+            call.sentTo?.pending?.remove(call.id)
         }
     }
 
     private fun ensureRunningLocked(): Running {
         running?.let { if (it.process.isAlive) return it }
         running = null
+        if (disposed) throw ScannerException("The bridge was stopped (the IDE is shutting down).", ScannerException.Kind.BRIDGE_CRASHED)
         val config = configProvider()
         val script = config.script
         if (script == null || !script.isFile) {
@@ -205,10 +306,12 @@ class BridgeProcess(private val configProvider: () -> BridgeConfig) : SecretScan
         env["MPG_DETECTOR"] = config.detector.ifBlank { "regex" }
         if (!config.mpgCache.isNullOrBlank()) env["MPG_CACHE"] = config.mpgCache
         if (!config.mellumKey.isNullOrEmpty()) env["MELLUM_KEY"] = config.mellumKey
+        // The key the child really gets: the settings one, else one inherited from the IDE's environment.
+        val key = cmd.effectiveEnvironment["MELLUM_KEY"]
         val process = try {
             cmd.createProcess()
         } catch (e: ExecutionException) {
-            throw ScannerException("Could not start Python (${config.python}): ${e.message}", ScannerException.Kind.PYTHON_NOT_FOUND, e)
+            throw ScannerException(scrub("Could not start Python (${config.python}): ${e.message}", key), ScannerException.Kind.PYTHON_NOT_FOUND, e)
         }
         log.info("Co-Co Mellum bridge started: ${config.python} ${script.absolutePath} (detector ${env["MPG_DETECTOR"]})")
         val r = Running(process, OutputStreamWriter(process.outputStream, StandardCharsets.UTF_8), config)
@@ -218,7 +321,7 @@ class BridgeProcess(private val configProvider: () -> BridgeConfig) : SecretScan
             try {
                 BufferedReader(InputStreamReader(process.errorStream, StandardCharsets.UTF_8)).useLines { lines ->
                     for (line in lines) {
-                        val clean = scrub(line, config.mellumKey)
+                        val clean = scrub(line, key)
                         log.debug("bridge: $clean")
                         synchronized(stderrTail) {
                             stderrTail.addLast(clean)
@@ -241,6 +344,7 @@ class BridgeProcess(private val configProvider: () -> BridgeConfig) : SecretScan
             val exit = runCatching { process.waitFor(2, TimeUnit.SECONDS); process.exitValue() }.getOrNull()
             // Nobody reads its answers any more: never leave the process behind (it may hold MELLUM_KEY).
             r.kill()
+            runCatching { r.writer.close() } // the child is gone, so a blocked write has failed by now
             Thread.sleep(50) // let the stderr thread catch the last lines
             val tail = synchronized(stderrTail) { stderrTail.joinToString("\n") }
             val msg = buildString {
@@ -281,6 +385,9 @@ class BridgeProcess(private val configProvider: () -> BridgeConfig) : SecretScan
         Thread(body, name).apply { isDaemon = true; start() }
 
     companion object {
+        /** The bridge protocol version this plugin speaks (`PROTOCOL` in gateway/ide_bridge.py). */
+        const val PROTOCOL = 1
+
         /**
          * One JSON request line. Every non-ASCII char is written as \uXXXX, so the bridge sees exactly the
          * UTF-16 units of the document (lone surrogates included) and the offsets it returns line up.
@@ -312,7 +419,7 @@ class BridgeProcess(private val configProvider: () -> BridgeConfig) : SecretScan
             append('"')
         }
 
-        /** The key must never reach a log, even if a detector prints it. */
+        /** The key must never reach a log or a notification, even if a detector prints it. Keys under 4 chars are left alone. */
         internal fun scrub(line: String, key: String?): String =
             if (key.isNullOrEmpty() || key.length < 4) line else line.replace(key, "***")
     }

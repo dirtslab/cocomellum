@@ -98,7 +98,7 @@ private class RulesView(private val project: Project) : SimpleToolWindowPanel(tr
         override fun actionPerformed(e: AnActionEvent) = refresh()
     }
 
-    private inner class RemoveAction : DumbAwareAction("Remove", "Remove the selected rule (the value goes back to what the detector says)", AllIcons.General.Remove) {
+    private inner class RemoveAction : DumbAwareAction("Remove", "Remove the selected rule (the value is then masked only if the detector finds it or a gateway already masked it)", AllIcons.General.Remove) {
         override fun getActionUpdateThread() = ActionUpdateThread.EDT
 
         override fun update(e: AnActionEvent) {

@@ -1,7 +1,8 @@
 """Per-project user rules: values the user marked as secret, and values marked as not a secret.
 
 Written by the IDE plugin (through gateway/ide_bridge.py), read by both gateways, so a mark made in the
-editor is applied the next time the agent sends anything (notes/ide-plugin.md, "Rules semantics").
+editor reaches the agent without a restart: gateway-live applies it to the next request, gateway-acp to its
+shadow copy at the end of the current turn (notes/ide-plugin.md, "Rules semantics").
 
     $MPG_CACHE/rules/<name>-<sha256(realpath)[:10]>.json    dir 0700, file 0600, outside the repo
 
@@ -11,7 +12,9 @@ editor is applied the next time the agent sends anything (notes/ide-plugin.md, "
 
 The tag is the same as shadow.Workspace's and live_vault.VaultSet's. User secrets are stored raw (the gateway
 must find them, the vault keeps raw values at the same protection level); allowlisted values only as a hash
-and a short hint. A missing file means no rules: apply() then only merges the detector spans.
+and a short hint. A missing file means no rules: apply() then only merges the detector spans. A file that
+can't be read as version 1 (bad JSON, a list that isn't one, a secret validate_secret rejects) raises
+ValueError, so the gateways fail closed instead of sending marked secrets unmasked.
 
 Marks are by value, not by location. The latest action wins: marking a value as secret removes it from the
 allowlist and the other way round. Any value can be allowlisted, even one in a known token format: the user
@@ -75,7 +78,7 @@ def validate_secret(value: str) -> None:
 
 
 def merge(spans) -> list[tuple[int, int]]:
-    """Sort and union overlapping or touching spans (same rule as shadow._merge)."""
+    """Sort and union overlapping or touching spans."""
     out: list[list[int]] = []
     for s, e in sorted(spans):
         if out and s <= out[-1][1]:
@@ -122,15 +125,16 @@ def occurrences(text: str, value: str) -> list[tuple[int, int]]:
 
 # --- file I/O ------------------------------------------------------------------------------------------
 
-def _private_dir(p: Path) -> Path:
+def private_dir(p: Path) -> Path:
     p.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(p, 0o700)
     return p
 
 
-def _write_private(path: Path, data: bytes) -> None:
-    """Atomic write, mode 0600 from the start (the file holds raw secret values). Same as live_vault's."""
-    _private_dir(path.parent)
+def write_private(path: Path, data: bytes) -> None:
+    """Atomic write, mode 0600 from the start (the file holds raw secret values). Shared by shadow.py and
+    the live gateway."""
+    private_dir(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -151,15 +155,25 @@ def _signature(path: Path):
 
 
 def _parse(raw: str, path: Path) -> tuple[list[str], dict[str, str]]:
+    # Fail closed: ignoring the file, or part of it, would send the user's marked secrets unmasked.
     try:
         data = json.loads(raw)
-        assert isinstance(data, dict)
-    except (ValueError, AssertionError) as e:
-        # Fail closed: ignoring the file would send the user's marked secrets unmasked.
+    except ValueError as e:
         raise ValueError(f"rules file {path} is unreadable: {e}") from e
+    if not isinstance(data, dict):
+        raise ValueError(f"rules file {path} is unreadable: not a JSON object")
+    if data.get("version", VERSION) != VERSION:
+        raise ValueError(f"rules file {path} has version {data.get('version')!r}; this gateway reads {VERSION}")
+    for key in ("secrets", "not_secrets"):
+        if not isinstance(data.get(key) or [], list):
+            raise ValueError(f"rules file {path} is unreadable: {key!r} is not a list")
     secrets, seen = [], set()
-    for v in data.get("secrets") or []:
-        if isinstance(v, str) and v and v not in seen:
+    for i, v in enumerate(data.get("secrets") or []):
+        try:
+            validate_secret(v)
+        except ValueError as e:  # the message never contains the value
+            raise ValueError(f"rules file {path} is unreadable: secret #{i + 1}: {e}") from e
+        if v not in seen:
             seen.add(v)
             secrets.append(v)
     not_secrets = {}
@@ -251,7 +265,7 @@ class Rules:
     def _edit(self):
         """Read the file fresh under an exclusive flock, let the caller change the lists, write it back."""
         with self._lock:
-            _private_dir(self.path.parent)
+            private_dir(self.path.parent)
             lock_path = self.path.with_name(self.path.name + ".lock")
             fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
             try:
@@ -267,7 +281,7 @@ class Rules:
                     data = {"version": VERSION, "project": self.project, "secrets": state["secrets"],
                             "not_secrets": [{"sha256": h, "hint": t} for h, t in state["not_secrets"].items()]}
                     # ensure_ascii: lone surrogates (undecodable bytes in a file) survive the round trip
-                    _write_private(self.path, (json.dumps(data, indent=1) + "\n").encode("ascii"))
+                    write_private(self.path, (json.dumps(data, indent=1) + "\n").encode("ascii"))
                 self._sig = None  # re-read on the next access (picks up our write and anyone else's)
                 self.refresh()
             finally:

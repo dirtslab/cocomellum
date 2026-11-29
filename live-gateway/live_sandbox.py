@@ -49,6 +49,13 @@ def _hide(path: Path, home: Path) -> list[str]:
     return ["--ro-bind", "/dev/null", str(path)]
 
 
+def agent_can_write(path) -> bool:
+    """Whether the sandboxed agent sees path read-write: it is under $HOME or an MPG_SANDBOX_RW entry."""
+    real = Path(os.path.realpath(path))
+    roots = [Path.home(), *filter(None, os.environ.get("MPG_SANDBOX_RW", "").split(":"))]
+    return any(real.is_relative_to(os.path.realpath(r)) for r in roots)
+
+
 def wrap(downstream: list[str], env: dict, cache: Path, ca_cert: Path,
          hide=()) -> tuple[list[str], dict, list[str]]:
     """Return (argv, env, notes) to start the downstream agent sandboxed; env is a modified copy.
@@ -120,7 +127,8 @@ def wrap(downstream: list[str], env: dict, cache: Path, ca_cert: Path,
 
 
 if __name__ == "__main__":  # print the bwrap command, e.g. `python3 live_sandbox.py copilot-acp --acp`
-    from shadow import CACHE
-    a, _, n = wrap(sys.argv[1:], dict(os.environ), CACHE, CACHE / "live" / "ca" / "ca.pem")
+    from rules import cache_dir
+    cache = cache_dir()
+    a, _, n = wrap(sys.argv[1:], dict(os.environ), cache, cache / "live" / "ca" / "ca.pem")
     print(" ".join(a))
     print("\n".join(n))

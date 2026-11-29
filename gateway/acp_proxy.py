@@ -6,12 +6,14 @@
 ACP is newline-delimited JSON-RPC over stdio, with requests in both directions (Air → agent:
 initialize, session/new, session/prompt, ...; agent → Air: session/update, session/request_permission,
 fs/*, terminal/*). Every line goes through the gateway, which may rewrite it, answer it itself, or add
-messages. Lines the gateway leaves untouched are relayed byte for byte.
+messages. Lines the gateway leaves untouched are relayed byte for byte. Fail closed: a line that is not a
+JSON object is dropped, and a message the gateway fails on is never forwarded (a request gets an error reply,
+a response is replaced by an error response, so neither side waits forever).
 
 Rule: stdout carries ACP messages only. Diagnostics go to stderr or the log file.
 
 The log holds the real, unsanitized traffic (prompts, file contents), so it is written with mode 0600
-under ~/.cache/mpg/logs, outside any repo. Entries: "dir" is the wire a message arrived on
+under $MPG_LOGS, else $MPG_CACHE/logs (default ~/.cache/mpg/logs), outside any repo. Entries: "dir" is the wire a message arrived on
 (AIR→AGENT / AGENT→AIR) or PROXY→AIR / PROXY→AGENT for messages the gateway made up; "forwarded": true
 marks the rewritten version of a message as it was actually sent on.
 
@@ -23,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import signal
@@ -31,8 +34,9 @@ import threading
 import time
 from pathlib import Path
 
+import rules
 import sandbox
-from acp_gateway import AGENT, AIR, Gateway, Out, log_err
+from acp_gateway import AGENT, AIR, Gateway, Out, error_reply, log_err
 from shadow import CACHE
 
 AIR_TO_AGENT = "AIR→AGENT"
@@ -44,7 +48,7 @@ LINE_LIMIT = 64 * 1024 * 1024
 
 class TrafficLog:
     def __init__(self, path: Path):
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         self.f = os.fdopen(fd, "a", encoding="utf-8", errors="surrogateescape")
         self.path = path
@@ -70,7 +74,8 @@ class TrafficLog:
 
 class StdinReader:
     """readline() over our stdin, whatever it is (pipe, file, tty). A daemon thread does the blocking
-    reads, so a still-open stdin never keeps the process alive after the agent is gone."""
+    reads, so a still-open stdin never keeps the process alive after the agent is gone (the process then
+    ends through exit_now)."""
 
     def __init__(self):
         loop = asyncio.get_running_loop()
@@ -94,17 +99,30 @@ class Router:
 
     async def route(self, direction: str, line: bytes) -> None:
         self.log.write(direction, line)
-        source_target = AGENT if direction == AIR_TO_AGENT else AIR
+        sender, source_target = (AIR, AGENT) if direction == AIR_TO_AGENT else (AGENT, AIR)
         try:
             msg = json.loads(line)
         except ValueError:
             msg = None
-        if self.gw is None or not isinstance(msg, dict):
+        if self.gw is None:
             await self.writers[source_target](line)
+            return
+        if not isinstance(msg, dict):  # invalid JSON, a batch, ...: the gateway can't check it
+            self.log.note(f"{direction}: dropped a line that is not a JSON object")
             return
         before = json.dumps(msg, sort_keys=True)
         handler = self.gw.from_air if direction == AIR_TO_AGENT else self.gw.from_agent
-        outs: list[Out] = await handler(msg)
+        try:
+            outs: list[Out] = await handler(msg)
+        except Exception as e:  # fail closed: never forward a message the rules could not handle
+            log_err(f"{direction}: gateway error, message dropped: {e!r}")
+            self.log.note(f"{direction}: gateway error, message dropped: {e!r}")
+            if "id" not in msg:
+                return  # a notification: nobody waits for it
+            reply = error_reply(msg, "the gateway could not process this message")
+            # A failed request is answered to its sender; a failed response still reaches its requester.
+            target = sender if msg.get("method") else source_target
+            outs = [Out(target, reply, True)]
         for out in outs:
             if out.synthetic:
                 self.log.write("PROXY→AIR" if out.target == AIR else "PROXY→AGENT", msg=out.msg)
@@ -151,6 +169,11 @@ async def run(downstream: list[str], log: TrafficLog, transparent: bool) -> int:
         else:
             log.note("sandbox OFF (MPG_SANDBOX=0): the agent can read files outside the shadow copy via relative paths")
             log_err("WARNING: sandbox off (MPG_SANDBOX=0)")
+    cwd = None
+    if not transparent and not sandbox.enabled():
+        # Unsandboxed the agent would inherit our cwd, possibly the real project: start it in the shadow root.
+        cwd = CACHE / "shadow"
+        cwd.mkdir(parents=True, exist_ok=True, mode=0o700)
     proc = await asyncio.create_subprocess_exec(
         *argv,
         stdin=asyncio.subprocess.PIPE,
@@ -158,6 +181,7 @@ async def run(downstream: list[str], log: TrafficLog, transparent: bool) -> int:
         stderr=None,  # inherit: the agent's stderr ends up wherever Air puts ours
         limit=LINE_LIMIT,
         env=env,
+        cwd=cwd,
     )
     log.note(f"spawned pid={proc.pid}: {downstream}" + (" (transparent)" if transparent else ""))
     log_err(f"downstream pid {proc.pid}, traffic log {log.path}")
@@ -186,19 +210,10 @@ async def run(downstream: list[str], log: TrafficLog, transparent: bool) -> int:
     down = asyncio.create_task(pump(AGENT_TO_AIR, proc.stdout, router))
 
     done, _ = await asyncio.wait({up, down}, return_when=asyncio.FIRST_COMPLETED)
-    if up in done:
-        # Air closed our stdin: close the agent's, give it a moment, then make sure it is gone.
-        log.note("Air closed stdin")
-        if proc.stdin and not proc.stdin.is_closing():
-            proc.stdin.close()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=3)
-        except asyncio.TimeoutError:
-            proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3)
-            except asyncio.TimeoutError:
-                proc.kill()
+    # Whichever side ended (Air closed our stdin, the agent its stdout, or a pump failed), the agent must not
+    # outlive the relay: with its stdin still open it would keep running, and proc.wait() below never return.
+    log.note("Air closed stdin" if up in done else "agent output ended")
+    await stop_agent(proc)
     # Flush whatever the agent still had to say, then stop.
     try:
         await asyncio.wait_for(down, timeout=3)
@@ -214,10 +229,41 @@ async def run(downstream: list[str], log: TrafficLog, transparent: bool) -> int:
     return code if code >= 0 else 128 - code  # killed by signal N -> 128+N, like a shell
 
 
+async def stop_agent(proc) -> None:
+    """Close the agent's stdin and give it a moment to exit, then terminate it, then kill it."""
+    if proc.stdin and not proc.stdin.is_closing():
+        proc.stdin.close()
+    for escalate in (None, proc.terminate, proc.kill):
+        if escalate:
+            with contextlib.suppress(ProcessLookupError):  # it exited in the meantime
+                escalate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3)
+            return
+        except asyncio.TimeoutError:
+            pass
+
+
+def log_dir() -> Path:
+    """Where traffic logs go: $MPG_LOGS, else $MPG_CACHE/logs. Shared with the live gateway."""
+    return Path(os.environ.get("MPG_LOGS") or rules.cache_dir() / "logs")
+
+
+def exit_now(code: int):
+    """Exit without the interpreter's shutdown. StdinReader's daemon thread may still be blocked reading our
+    stdin (Air keeps it open after the agent died); a normal exit then aborts with 'Fatal Python error: could
+    not acquire lock for <stdin>' (SIGABRT) and the agent's exit code is lost."""
+    for f in (sys.stdout, sys.stderr):
+        with contextlib.suppress(OSError, ValueError):
+            f.flush()
+    os._exit(code)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--log", type=Path, default=os.environ.get("MPG_ACP_LOG"),
-                    help="JSONL traffic log (default ~/.cache/mpg/logs/acp-<time>-<pid>.jsonl, or $MPG_ACP_LOG)")
+                    help="JSONL traffic log (default $MPG_LOGS or $MPG_CACHE/logs, i.e. ~/.cache/mpg/logs, "
+                         "/acp-<time>-<pid>.jsonl; or $MPG_ACP_LOG)")
     ap.add_argument("--transparent", action="store_true",
                     help="relay and log only, no privacy rules (step 1 behaviour, for debugging)")
     ap.add_argument("--downstream", nargs=argparse.REMAINDER, required=True,
@@ -226,8 +272,7 @@ def main() -> int:
     if not args.downstream:
         ap.error("--downstream needs a command")
 
-    log_path = args.log or (Path.home() / ".cache/mpg/logs"
-                            / f"acp-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.jsonl")
+    log_path = args.log or log_dir() / f"acp-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.jsonl"
     log = TrafficLog(Path(log_path))
     try:
         return asyncio.run(run(args.downstream, log, args.transparent))
@@ -238,4 +283,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    exit_now(main())

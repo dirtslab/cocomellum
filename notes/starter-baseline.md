@@ -48,8 +48,8 @@ No repo failed or timed out, and round-trip and placeholder consistency were 100
 
 1. **`URL_CRED_RE` is quadratic on long base64 lines** (`starter/detectors.py`). The pattern
    `[a-z][a-z0-9+.\-]*://` re-scans the whole run of characters from every start position. In repo
-   `7738e44d`, two YAML files with 88k-character base64 lines take about 67 s each, so about 146 s for a 672 KB
-   repo. A longer blob in the hidden set would hit the 300 s timeout, and every secret in that repo would count
+   `bench/dev/7738e44d`, two YAML files with 88k-character base64 lines take about 67 s each, so about 146 s for a
+   672 KB repo. A longer blob in the hidden set would hit the 300 s timeout, and every secret in that repo would count
    as leaked. The `mellum` detector runs the same regex inside its `GATEWAY_BUDGET_S`. Fix: anchor the scheme
    (for example, require that it does not follow a scheme character), or skip or limit very long lines.
 2. **The `mellum` detector treats missing verdicts as safe.** It keeps only candidates that Mellum2 answers
@@ -61,7 +61,7 @@ No repo failed or timed out, and round-trip and placeholder consistency were 100
 4. **Placeholder collision in `restore`.** `restore` replaces every `<SECRET_N>` in the text, including ones that
    were in the original file (docs, templates). Such a file would get someone else's secret written into it and
    the round trip would break. Dev has no literal `<SECRET_N>` text, so this is a risk for the hidden set only.
-5. **`KEYWORD_RE` false positive breaks TOML.** In `78e5819e/app/a3f07a59.toml`, the line
+5. **`KEYWORD_RE` false positive breaks TOML.** In `bench/dev/78e5819e/app/a3f07a59.toml`, the line
    `passlib = {extras = [...]}` matches `pass…=` and `{extras` gets masked. The file no longer parses. This is
    the only parse failure for `regex`. Values that start with `{` or `[`, and keys like `passlib`, should be
    excluded.
@@ -78,5 +78,5 @@ No repo failed or timed out, and round-trip and placeholder consistency were 100
   In CredData files it is capped at 1 per line and 25 per file, and lines that look like credentials or contain
   an email are excused.
 - Integrity = round trip × parse share × (0.5 + 0.5 × consistency).
-- Installing PyYAML (and having `node` available) widens the parse check to `.yml`/`.yaml` (and JS). Install it so
-  the local numbers match what the final scoring checks.
+- The scorer checks `.yml`/`.yaml` only if PyYAML is installed, and `.js` only if `node` is on PATH (it was for the
+  run above). Install PyYAML so the local numbers match what the final scoring checks.

@@ -80,6 +80,28 @@ class BridgeProcessTest {
     }
 
     @Test
+    fun loneSurrogateBeforeAMarkedValueKeepsTheOffsets() {
+        bridge.markSecret(project.path, "db-internal.corp")
+        val text = "x\uD800 y \uDFFF host db-internal.corp"
+        assertEquals(listOf("db-internal.corp" to SpanSource.USER), texts(text))
+    }
+
+    @Test
+    fun mergedSpanPartsAndKnownValuesAreParsed() {
+        // A value the gateways already masked (shadow map, same tag as the rules file) shows up as known.
+        val tag = File(bridge.listRules(project.path).rulesPath!!).nameWithoutExtension
+        cache.resolve("maps").apply { mkdirs() }.resolve("$tag.json").writeText("""{"<SECRET_1>": "known-value-42"}""")
+        bridge.markSecret(project.path, "@db.internal")
+        val text = "password = hunter2xyz@db.internal\nalso known-value-42\n"
+        val spans = bridge.scan(project.path, "app.env", text).spans
+        assertEquals(listOf("hunter2xyz@db.internal" to SpanSource.USER, "known-value-42" to SpanSource.KNOWN),
+            spans.map { text.substring(it.start, it.end) to it.source })
+        assertEquals(listOf("hunter2xyz@db.internal" to SpanSource.DETECTOR, "@db.internal" to SpanSource.USER),
+            spans[0].parts.map { text.substring(it.start, it.end) to it.source })
+        assertTrue(spans[1].parts.isEmpty())
+    }
+
+    @Test
     fun invalidValueIsRefusedAndTheBridgeKeepsWorking() {
         val e = runCatching { bridge.markSecret(project.path, "two\nlines") }.exceptionOrNull()
         assertTrue("got $e", e is ScannerException && e.kind == ScannerException.Kind.BRIDGE_ERROR)

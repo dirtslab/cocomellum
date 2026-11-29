@@ -1,8 +1,9 @@
 """Bridge between the Co-Co Mellum IntelliJ plugin and the gateway's detector and rules (notes/ide-plugin.md).
 
 One long-lived child process of the IDE, JSON lines over stdio: one request per line on stdin, one response
-per line on stdout, matched by "id". stdout carries nothing else: at start the real stdout is kept for the
-protocol and fd 1 / sys.stdout are pointed at stderr, so a stray print (from a detector, say) goes to stderr.
+per line on stdout, matched by "id". stdout carries nothing else: main() keeps the real stdout for the protocol
+and points fd 1 / sys.stdout at stderr before it imports the detector, so a stray print (from the detector at
+import time or while scanning, say) goes to stderr.
 
     {"id":1,"op":"hello"}
     {"id":2,"op":"scan","project":"/abs/project","path":"rel/or/abs","text":"..."}
@@ -16,12 +17,14 @@ protocol and fd 1 / sys.stdout are pointed at stderr, so a stray print (from a d
 
 Sources: "user" = a value the user marked as secret, "detector" = the detector (MPG_DETECTOR, default regex)
 found it, "known" = a value the gateways already masked for this project (shadow map or live vault), found
-again here. Overlapping or touching spans are merged (the gateways mask their union with one placeholder); the
-merged span takes the strongest source (user > detector > known). A merged span made of several pieces also lists
+again here (a value that is itself placeholder text, like "<SECRET_3>", is not a secret: skipped). Overlapping
+or touching spans are merged (the gateways mask their union with one placeholder); the merged span takes the
+strongest source (user > detector > known). A merged span made of several pieces also lists
 them as "parts" ({"start","end","source"}, same offsets): the values the rules know. Not a Secret or Unmark on a
 merged highlight acts on its parts, since the union text itself matches no rule and no detector span.
 
-Env: MPG_DETECTOR, MPG_CACHE, and MELLUM_KEY / MELLUM_URL for the mellum detector only (never echoed).
+Env: MPG_DETECTOR, MPG_CACHE, and for the mellum detector only its own settings (MELLUM_KEY, never echoed;
+MELLUM_URL, MELLUM_MODEL, MELLUM_THREADS, MELLUM_RETRIES, GATEWAY_BUDGET_S).
 """
 
 from __future__ import annotations
@@ -38,12 +41,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "starter"))
 sys.path.insert(1, str(HERE))
-import detectors  # noqa: E402
 import rules  # noqa: E402
+
+detectors = None  # imported by main() once stdout is safe: the detector may print at import time
 
 PROTOCOL = 1
 PREFERENCE = {"user": 3, "detector": 2, "known": 1}
 ASTRAL = re.compile("[\U00010000-\U0010FFFF]")
+PLACEHOLDER = re.compile(r"<SECRET_\d+>")
 
 
 # --- offsets -------------------------------------------------------------------------------------------
@@ -131,9 +136,12 @@ def _read_values(path: Path) -> list[str]:
 
 def known_values(project: str) -> set[str]:
     """Values the gateways masked for this project: shadow map ($MPG_CACHE/maps/<tag>.json, shadow.Workspace)
-    and live vault ($MPG_CACHE/live/vaults/<tag>.json, live_vault.VaultSet.for_root). Same tag as the rules."""
+    and live vault ($MPG_CACHE/live/vaults/<tag>.json, live_vault.VaultSet.for_root). Same tag as the rules.
+    A value that is itself placeholder text is left out: the shadow map keeps literal "<SECRET_N>" text found in
+    real files under a placeholder of its own, only so that restore gives it back."""
     cache, tag = rules.cache_dir(), rules.project_tag(project)
-    return set(_read_values(cache / "maps" / f"{tag}.json")) | set(_read_values(cache / "live" / "vaults" / f"{tag}.json"))
+    values = set(_read_values(cache / "maps" / f"{tag}.json")) | set(_read_values(cache / "live" / "vaults" / f"{tag}.json"))
+    return {v for v in values if not PLACEHOLDER.fullmatch(v)}
 
 
 # --- ops -----------------------------------------------------------------------------------------------
@@ -252,6 +260,7 @@ def handle(line: str) -> dict:
 
 
 def main() -> int:
+    global detectors
     # Keep the real stdout for the protocol, then send fd 1 and sys.stdout to stderr: nothing else
     # (a print in a detector, a child process) can write into the protocol stream.
     sys.stdout.flush()
@@ -259,6 +268,7 @@ def main() -> int:
     os.dup2(2, 1)
     out = io.TextIOWrapper(os.fdopen(proto_fd, "wb"), encoding="utf-8", newline="\n")
     sys.stdout = sys.stderr
+    import detectors  # noqa: E402  only now: a print at import time must not reach the protocol stream
     stdin = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="surrogateescape", newline="\n")
     while True:
         line = stdin.readline()

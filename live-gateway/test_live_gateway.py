@@ -1,7 +1,7 @@
 """Offline tests for the ACP side of the live gateway (live_gateway.py, live_sandbox.py, bin/gateway-live,
 bin/install-air). No Copilot, no IDE, no network: the proxy and its stats are fakes.
 
-    python3 -m unittest discover -s live-gateway -p 'test_live_*.py' -v
+    python3 -m unittest discover -s live-gateway -p 'test_*.py' -v
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _TMP = tempfile.TemporaryDirectory()
 os.environ["MPG_CACHE"] = str(Path(_TMP.name) / "cache")  # before shadow.py reads it
@@ -28,9 +29,10 @@ sys.path.insert(1, str(HERE.parent / "gateway"))  # shared ACP/sandbox/shadow mo
 
 import live_gateway  # noqa: E402
 import live_sandbox  # noqa: E402
+import rules  # noqa: E402
 from acp_gateway import AGENT, AIR  # noqa: E402
 from acp_proxy import AIR_TO_AGENT, Router, TrafficLog  # noqa: E402
-from live_gateway import LiveGateway, downstream_env, trust_bundle  # noqa: E402
+from live_gateway import LiveGateway, ProjectVaults, downstream_env, trust_bundle  # noqa: E402
 from live_vault import ScanGate, Vault, VaultSet  # noqa: E402
 
 PASSWORD = "Sup3rS3cretValue42"
@@ -211,6 +213,21 @@ class LiveGatewayTest(unittest.TestCase):
         error = {"jsonrpc": "2.0", "id": 4, "error": {"code": -1, "message": "x"}}
         self.assertEqual([o.msg for o in run(self.gw.from_agent(copy.deepcopy(error)))], [error])
 
+    def test_repo_outside_sandbox_warned_once(self):
+        """With the sandbox on, a repo outside $HOME and MPG_SANDBOX_RW is named once in Air's chat."""
+        self.gw.can_see = live_sandbox.agent_can_write
+        with mock.patch.dict(os.environ, {"HOME": str(self.dir / "home"), "MPG_SANDBOX_RW": ""}):
+            self.open_session(self.repo)
+            self.prompt()
+            text = notice_text(self.end_turn()[0])
+            self.assertIn(f"{os.path.realpath(self.repo)} is outside $HOME and not in MPG_SANDBOX_RW", text)
+            self.prompt(req_id=3)
+            self.assertNotIn("MPG_SANDBOX_RW", notice_text(self.end_turn(req_id=3)[0]))
+        with mock.patch.dict(os.environ, {"HOME": str(self.repo.parent), "MPG_SANDBOX_RW": ""}):
+            self.open_session(self.repo, sid="s2", req_id=4)  # inside $HOME: no warning
+            self.prompt(sid="s2", req_id=5)
+            self.assertNotIn("MPG_SANDBOX_RW", notice_text(self.end_turn(req_id=5)[0]))
+
     def test_router_relays_original_bytes(self):
         sent = []
 
@@ -251,6 +268,19 @@ class ProjectVaultBindingTest(unittest.TestCase):
     def tearDown(self):
         self.assertTrue(self.gate.wait(30))
 
+    def test_bookkeeping_error_after_bind_keeps_binding_and_relay(self):
+        """An error in the rest of the binding bookkeeping (here the sandbox check) is logged as a binding
+        error; the session is still bound to its project vault and the reply still reaches Air."""
+        def can_see(path):
+            raise RuntimeError("no HOME")
+        self.gw.can_see = can_see
+        self.open_session(self.repo, sid="sess-1", req_id=1)  # asserts the reply is relayed unchanged
+        self.open_session(self.other, sid="sess-2", req_id=3)
+        self.assertTrue(self.gate.wait(30))
+        self.assertIn(PASSWORD, self.vault.resolve(["sess-1"]).mapping().values())
+        self.assertIn("OtherProjectPw99", self.vault.resolve(["sess-2"]).mapping().values())
+        self.assertTrue(any("binding session sess-1 failed" in n for n in self.notes), self.notes)
+
     def test_session_bound_to_scanned_project_vault(self):
         self.open_session(self.repo, sid="sess-1", req_id=1)
         self.open_session(self.other, sid="sess-2", req_id=3)
@@ -261,6 +291,78 @@ class ProjectVaultBindingTest(unittest.TestCase):
         self.assertEqual(v2.mapping(), {"<SECRET_1>": "OtherProjectPw99"})  # its own numbering, from 1
         self.assertNotIn(PASSWORD, v2.path.read_text())
         self.assertIsNone(self.vault.resolve(["unknown"]))  # two projects open: unknown session can't be placed
+
+
+class BrokenProjectVaultTest(unittest.TestCase):
+    """A project whose vault can't be opened (corrupt rules file) must fail closed: its requests are refused,
+    not masked with the no-project vault, which knows none of the repo's or the user's secrets."""
+
+    open_session = LiveGatewayTest.open_session
+    prompt = LiveGatewayTest.prompt
+    end_turn = LiveGatewayTest.end_turn
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(dir=_TMP.name))
+        self.repo = make_repo(f"broken-{self.dir.name}")
+        self.rules_file = rules.rules_path(self.repo)
+        self.rules_file.parent.mkdir(parents=True, exist_ok=True)
+        self.rules_file.write_text("{not json")
+        self.addCleanup(self.rules_file.unlink, missing_ok=True)
+        self.vault = ProjectVaults(self.dir / "vaults", detector="regex")
+        self.stats, self.gate, self.notes = FakeStats(), ScanGate(), []
+        self.gw = LiveGateway(self.vault, self.stats, self.gate, note=self.notes.append)
+
+    def tearDown(self):
+        self.assertTrue(self.gate.wait(30))
+
+    def test_requests_refused_and_reported(self):
+        self.assertIs(self.vault.resolve([]), self.vault.resolve(["x"]))  # before any project: the fallback
+        self.assertIsNotNone(self.vault.resolve([]))
+        self.open_session(self.repo)
+        self.assertTrue(self.gate.wait(30))
+        self.assertIsNone(self.vault.resolve(["s1"]))
+        self.assertIsNone(self.vault.resolve([]))  # not the no-project vault: it can't be told apart
+        self.assertTrue(any("cannot open the vault" in n for n in self.notes), self.notes)
+        self.assertFalse(any("turn notice failed" in n for n in self.notes), self.notes)
+        self.prompt()
+        text = notice_text(self.end_turn()[0])
+        self.assertIn("vault could not be opened", text)
+        self.assertIn("refuses its model requests", text)
+        self.assertNotIn("only masked as the detector finds them", text)
+
+    def test_session_load_refused_too(self):
+        run(self.gw.from_air({"jsonrpc": "2.0", "id": 7, "method": "session/load",
+                              "params": {"sessionId": "old", "cwd": str(self.repo), "mcpServers": []}}))
+        self.assertTrue(self.gate.wait(30))
+        self.assertIsNone(self.vault.resolve(["old"]))
+
+    def test_healthy_project_unaffected_and_repair_works(self):
+        good = make_repo(f"good-{self.dir.name}")
+        self.open_session(self.repo, sid="bad", req_id=1)
+        self.open_session(good, sid="ok", req_id=3)
+        self.assertTrue(self.gate.wait(30))
+        self.assertIsNone(self.vault.resolve(["bad"]))
+        self.assertIn(PASSWORD, self.vault.resolve(["ok"]).mapping().values())
+        self.assertIsNone(self.vault.resolve(["unknown"]))
+        # The user fixes the rules file: a new session of that project works again.
+        self.rules_file.unlink()
+        self.open_session(self.repo, sid="bad2", req_id=5)
+        self.assertTrue(self.gate.wait(30))
+        self.assertIn(PASSWORD, self.vault.resolve(["bad2"]).mapping().values())
+        self.assertIsNone(self.vault.resolve(["bad"]))  # bound while broken: still refused
+
+
+class KeyValuesTest(unittest.TestCase):
+    def test_pem_and_base64_lines(self):
+        pem = ("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n  BKcwggSjAgEAAoIBAQC7  \nshort\n"
+               "-----END PRIVATE KEY-----\n")
+        values = live_gateway._key_values(pem)
+        self.assertIn(pem, values)
+        self.assertIn(pem.strip(), values)
+        self.assertIn("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", values)
+        self.assertIn("BKcwggSjAgEAAoIBAQC7", values)  # stripped
+        self.assertNotIn("short", values)               # under 16 characters
+        self.assertNotIn("-----BEGIN PRIVATE KEY-----", values)  # header lines are no secret
 
 
 class DownstreamEnvTest(unittest.TestCase):
@@ -383,6 +485,12 @@ class SandboxTest(unittest.TestCase):
         self.assertEqual(env["COPILOT_CACHE_HOME"], str(self.cache / "live/agent/cache"))
         self.assertIn("--secret-env-vars=COPILOT_GITHUB_TOKEN,GH_TOKEN,GITHUB_TOKEN", argv)
 
+    def test_agent_can_write(self):
+        self.assertTrue(live_sandbox.agent_can_write(self.home / "repo"))
+        self.assertFalse(live_sandbox.agent_can_write(self.tmp / "outside.txt"))
+        os.environ["MPG_SANDBOX_RW"] = f"{self.tmp / 'nonexistent'}:{self.tmp}"
+        self.assertTrue(live_sandbox.agent_can_write(self.tmp / "outside.txt"))
+
     def test_fails_closed_without_bwrap(self):
         old = os.environ["PATH"]
         os.environ["PATH"] = str(self.tmp / "empty")
@@ -396,6 +504,13 @@ class SandboxTest(unittest.TestCase):
         if not shutil.which("bwrap"):
             self.skipTest("bwrap not installed")
         h, c = self.home, self.cache
+        # An extra rw bind of ~/.config must not re-expose ~/.config/gh; a log under $HOME passed as hide= is
+        # covered; a rw path outside $HOME becomes visible and writable.
+        os.environ["MPG_SANDBOX_RW"] = f"{h}/.config:{self.tmp}/shared"
+        (self.tmp / "shared").mkdir()
+        log = h / "logs/acp-live.jsonl"
+        log.parent.mkdir()
+        log.write_text("traffic\n")
         script = " && ".join([
             f"test ! -e {h}/.ssh/id_rsa", f"test -d {h}/.ssh",
             f"test ! -s {h}/.netrc",
@@ -405,11 +520,14 @@ class SandboxTest(unittest.TestCase):
             f"test ! -e {c}/live/ca/ca.key", f"test ! -e {c}/live/vault.json",
             f"test -w {c}/live/agent",
             f"test ! -e {self.tmp}/outside.txt",
+            f"test ! -s {log}",
+            f"echo shared > {self.tmp}/shared/x.txt",
             f"grep -q hello {h}/repo/app.txt",
             f"echo new > {h}/repo/new.txt",
             "echo SANDBOX_OK",
         ])
-        argv, env, _ = live_sandbox.wrap(["/bin/sh", "-c", script], {"PATH": "/usr/bin:/bin"}, c, self.ca)
+        argv, env, _ = live_sandbox.wrap(["/bin/sh", "-c", script], {"PATH": "/usr/bin:/bin"}, c, self.ca,
+                                         hide=[log])
         p = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=30)
         if p.returncode != 0 and "SANDBOX_OK" not in p.stdout and "bwrap:" in p.stderr:
             self.skipTest(f"bwrap cannot run here: {p.stderr.strip()}")
@@ -417,6 +535,7 @@ class SandboxTest(unittest.TestCase):
         self.assertIn("SANDBOX_OK", p.stdout)
         self.assertEqual((h / "repo/new.txt").read_text(), "new\n")  # the real repo is writable
         self.assertEqual((h / ".ssh/id_rsa").read_text(), "PRIVATE KEY\n")  # host side untouched
+        self.assertEqual((self.tmp / "shared/x.txt").read_text(), "shared\n")
 
 
 class InstallAirTest(unittest.TestCase):
@@ -449,7 +568,7 @@ class InstallAirTest(unittest.TestCase):
 
     def test_unknown_launcher_refused(self):
         home = Path(tempfile.mkdtemp(dir=_TMP.name))
-        for bad in ("nope", "../bin/gateway-acp", "install-air"):
+        for bad in ("nope", "../bin/gateway-acp", "install-air", "cocomellum-bridge", "model-view"):
             p = self.run_install(home, "X", bad)
             self.assertNotEqual(p.returncode, 0)
         self.assertFalse((home / ".jetbrains/acp.json").exists())
@@ -513,16 +632,19 @@ class LauncherTest(unittest.TestCase):
                                         "-----END PRIVATE KEY-----\\n")
             class LiveProxy:
                 def __init__(self, vault, stats, ca_dir, log_dir, token=None, **kw):
-                    self.ca, self.token, self.kw = CA(ca_dir), token, kw
+                    self.ca, self.token, self.kw, self.vault = CA(ca_dir), token, kw, vault
                     Path({str(self.tmp / "proxy.json")!r}).write_text(json.dumps(
                         {{"upstream_proxy": kw.get("upstream_proxy"), "telemetry": kw.get("telemetry"),
-                          "gate": callable(kw.get("scan_gate")) and hasattr(kw.get("scan_gate"), "wait"),
+                          "gate": hasattr(kw.get("scan_gate"), "wait"), "vaults": type(vault).__name__,
                           "log_dir": str(log_dir)}}))
                 def start(self):
                     self.proxy_url = f"http://mpg:{{self.token}}@127.0.0.1:9"
                     return 9
                 def stop(self):
-                    Path({str(self.tmp / "stopped")!r}).write_text("1")
+                    # What the session's project vault makes of a `cat` of the CA key (known values only).
+                    masked = self.vault.resolve(["s1"]).mask_text("cat MIIEvQIBADANBgkqhkiG9w0BAQEFAASCfake",
+                                                                  detect=False)[0]
+                    Path({str(self.tmp / "stopped")!r}).write_text(masked)
             class Stats:
                 def snapshot(self):
                     return {{"model_calls": 0, "masked": 0, "placeholders": [], "telemetry_blocked": 0,
@@ -567,13 +689,53 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(proxy["upstream_proxy"], "http://corp.example:3128")
         self.assertEqual(proxy["telemetry"], "block")
         self.assertTrue(proxy["gate"])
-        self.assertTrue((self.tmp / "stopped").exists())
+        self.assertEqual(proxy["vaults"], "ProjectVaults")  # fails closed for a project with a broken vault
         # The CA key is mask-only: masked in every project, but never numbered or written to a vault file.
+        self.assertEqual((self.tmp / "stopped").read_text(), "cat <GATEWAY_SECRET>")
         vault_files = list((self.tmp / "cache/live/vaults").glob("*.json"))
         self.assertTrue(vault_files)
         for f in vault_files:
             self.assertNotIn("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCfake", f.read_text())
         self.assertNotIn("fake-not-a-key", (self.tmp / "t.jsonl").read_text())
+
+    def test_agent_stopped_when_its_output_ends(self):
+        """The agent's side of the relay ends while Air keeps our stdin open (here the agent closes its stdout;
+        a failing agent→Air pump is the same case): the gateway must close the agent's stdin and exit with the
+        agent's code, not wait forever, and not abort at interpreter exit (StdinReader's thread still reads)."""
+        agent = self.tmp / "agent.py"
+        agent.write_text(textwrap.dedent("""
+            import os, sys
+            print('{"jsonrpc": "2.0", "method": "session/update", "params": {}}', flush=True)
+            os.close(1)
+            sys.stdin.read()  # until the gateway closes our stdin
+            sys.exit(5)
+        """))
+        runner = self.tmp / "relay.py"
+        runner.write_text(textwrap.dedent(f"""
+            import asyncio, os, sys
+            from pathlib import Path
+            sys.path.insert(0, {str(HERE)!r})
+            sys.path.insert(1, {str(HERE.parent / 'gateway')!r})
+            import live_gateway
+            from acp_proxy import TrafficLog
+            argv = [sys.executable, {str(agent)!r}]
+            log = TrafficLog(Path({str(self.tmp / "relay.jsonl")!r}))
+            live_gateway.exit_now(asyncio.run(live_gateway._relay(argv, argv, dict(os.environ), log, None)))
+        """))
+        p = subprocess.Popen([sys.executable, str(runner)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env=self.env)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        try:
+            code = p.wait(timeout=30)  # stdin stays open: Air is still there
+        finally:
+            p.stdin.close()
+        out, err = p.stdout.read(), p.stderr.read()
+        p.stdout.close()
+        p.stderr.close()
+        self.assertEqual(code, 5, err)
+        self.assertNotIn(b"Fatal Python error", err)
+        self.assertEqual(json.loads(out)["method"], "session/update")
+        self.assertIn("agent output ended", (self.tmp / "relay.jsonl").read_text())
 
 
 if __name__ == "__main__":

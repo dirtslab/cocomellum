@@ -27,11 +27,23 @@ class MarkNotSecretAction : CocoAction() {
     }
 
     companion object {
-        /** The highlight under the right-click (or caret) wins; else a non-blank single-line selection; else null. */
+        /**
+         * The highlight under the right-click (or caret) wins, unless there is a selection that doesn't overlap
+         * it and the offset is only on its edge: a selection that ends where a highlight starts leaves the caret
+         * there, and the user means the selection. Then the selection, if it is non-blank and single-line; else null.
+         */
         fun values(e: AnActionEvent): List<String>? {
-            SecretTarget.from(e)?.let { return it.info.notSecretValues }
-            val selection = e.getData(CommonDataKeys.EDITOR)?.selectionModel?.selectedText
-            return if (selection.isNullOrBlank() || '\n' in selection || '\r' in selection) null else listOf(selection)
+            val selection = e.getData(CommonDataKeys.EDITOR)?.selectionModel
+            val target = SecretTarget.from(e)
+            if (target != null) {
+                val h = target.highlighter
+                val overlaps = selection != null && selection.selectionStart < h.endOffset && selection.selectionEnd > h.startOffset
+                if (selection?.hasSelection() != true || target.strictlyInside || overlaps) {
+                    return target.info.notSecretValues
+                }
+            }
+            val text = selection?.selectedText
+            return if (text.isNullOrBlank() || '\n' in text || '\r' in text) null else listOf(text)
         }
     }
 }

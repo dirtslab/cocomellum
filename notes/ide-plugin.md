@@ -10,7 +10,8 @@ IntelliJ IDEA 2026.3, build 263.7307.353 on this machine):
 
 These are not just cosmetic. The marks go into a per-project **rules file**. Both gateways (`gateway-acp`
 shadow copy, `gateway-live` MITM) read the same file, so a value you mark in the editor is masked, or left
-alone, the next time the agent in Air sends anything. The IDE highlight and the gateway mask must always agree.
+alone, without a restart: `gateway-live` applies it to the next request, `gateway-acp` at the end of the current
+turn (when it syncs the shadow copy). The IDE highlight and the gateway mask must always agree.
 
 The plugin lives in [`ide-plugin/`](../ide-plugin/). The Python side lives next to the gateways in
 `gateway/`. Status (2026-11-29): built and tested headlessly, not yet tried by hand in the IDE next to Air.
@@ -67,7 +68,8 @@ One JSON object per line, request → response matched by `id`. stderr is for lo
 
 ```jsonc
 → {"id":1,"op":"hello"}
-← {"id":1,"ok":true,"protocol":1,"detector":"regex","detectors":["noop","regex","entropy","mellum"]}
+← {"id":1,"ok":true,"protocol":1,"detector":"regex","detectors":["entropy","mellum","noop","regex"]}
+   // the plugin sends hello first to every new bridge: another protocol or an unknown detector stops it
 
 → {"id":2,"op":"scan","project":"/abs/project","path":"config/app.yaml","text":"…document text…"}
 ← {"id":2,"ok":true,"spans":[{"start":31,"end":41,"source":"detector"},{"start":80,"end":96,"source":"user"}],"rules_path":"…"}
@@ -82,7 +84,7 @@ One JSON object per line, request → response matched by `id`. stderr is for lo
 ← {"id":6,"ok":true,"rules_path":"…","secrets":[{"id":"<sha256>","hint":"db-…, 16 chars"}],"not_secrets":[{"id":"<sha256>","hint":"AKI…, 20 chars"}]}
    // ids are sha256 of the value (unmark accepts "sha256": id); raw values never leave the bridge
 
-← {"id":n,"ok":false,"error":"value spans several lines"}               // any failure
+← {"id":n,"ok":false,"error":"the value spans several lines; a secret must fit on one line"}   // any failure
 ```
 
 The plugin sends the document text, not the file on disk. Highlights then match what's on screen, unsaved
@@ -134,16 +136,16 @@ The gateways use it like this:
 | Feature | IntelliJ API | Where |
 |---|---|---|
 | *Scan File for Secrets* | `AnAction` + `Task.Backgroundable` (cancellable, progress) | Tools menu, editor popup, shortcut |
-| *Scan Selected Files* | same, iterates `VIRTUAL_FILE_ARRAY` | Project view popup |
+| *Scan for Secrets* | same, iterates `VIRTUAL_FILE_ARRAY` | Project view popup |
 | *Clear Secret Highlights* | `AnAction` | Tools menu, editor popup |
 | Highlight | `DocumentMarkupModel` + `addRangeHighlighter`, `TextAttributesKey` `COCOMELLUM_SECRET` (detector, known) and `COCOMELLUM_USER_SECRET`, error-stripe mark, gutter icon with tooltip ("Secret — Co-Co Mellum masks this before it reaches the model. Right-click → Not a Secret") | editor |
-| *Not a Secret* | `AnAction`; `update()` shows it when the caret / right-click offset is inside one of our highlighters (any source, no confirmation), or on a single-line selection | editor popup (also as an `IntentionAction` for Alt+Enter) |
+| *Not a Secret* | `AnAction`; `update()` shows it when the caret / right-click offset is on one of our highlighters (any source, no confirmation), or on a single-line selection. A selection that only touches a highlight (caret on its edge) wins over it | editor popup (also as an `IntentionAction` for Alt+Enter) |
 | *Mark as Secret* | `AnAction`; enabled for a non-blank single-line selection of ≥ 4 chars without a placeholder, else disabled with the reason as description | editor popup |
 | *Unmark* | `AnAction` on a user-marked highlight | editor popup |
 | Rules list | tool window listing hints, with Remove and Refresh buttons and the rules file path | *Co-Co Mellum* tool window (right) |
 | Settings | `Configurable`: Python path (default `python3`), gateway checkout path (default `$COCOMELLUM_HOME`, else found above the project), detector, Mellum key (`PasswordSafe`), `MPG_CACHE` override, scan timeout | Settings → Tools → Co-Co Mellum |
 | Colors | `ColorSettingsPage` for both attribute keys | Settings → Editor → Color Scheme |
-| Feedback | `NotificationGroup` "Co-Co Mellum" balloon: "app.yaml: 4 secrets (1 marked by you, 1 known from other files)"; errors with *Open settings* | |
+| Feedback | `NotificationGroup` "Co-Co Mellum" balloon: "app.yaml: 4 secrets (1 marked by you, 1 known from other files)"; files that were not scanned are named as such; errors with *Open settings* | |
 
 State: a project service `SecretHighlightService` keeps the highlighters per document, plus a snapshot per
 file (text + spans). A `FileEditorManagerListener` re-applies the snapshot when a file whose document was
@@ -167,12 +169,13 @@ highlights (open or not) plus the current one, so all occurrences update at once
 - [x] `ide-plugin/.gitignore`: `build/`, `.gradle/`, `.intellijPlatform/`, `.kotlin/` (plus `.idea/`, `*.iml`).
 
 ### 1. Python side (`gateway/`)
-- [x] `gateway/rules.py`: load and save (0600, atomic, reuse the `_write_private` pattern), `apply()`,
+- [x] `gateway/rules.py`: load and save (0600, atomic, reuse `write_private`), `apply()`,
       validation, mtime reload, project tag same as `shadow.Workspace`.
 - [x] `gateway/ide_bridge.py`: JSON-lines loop, ops `hello`/`scan`/`mark_secret`/`mark_not_secret`/
       `unmark`/`list_rules`, UTF-16 offsets, one bad request answers `ok:false` and never kills the loop.
       Detector from `MPG_DETECTOR`.
-- [x] `bin/cocomellum-bridge` launcher, like `bin/gateway-acp`, so the plugin only needs the checkout path.
+- [x] `bin/cocomellum-bridge` launcher for trying the protocol by hand from a shell. The plugin doesn't use it:
+      it runs `<python> -u <checkout>/gateway/ide_bridge.py` itself.
 - [x] Wire `rules.apply` into `shadow.py` (build and sync) and `live_vault.py` (detector spans, scan,
       known-value matching). Details: `air-integration-checklist.md` (step 5 findings) and
       `live-gateway.md` ("User rules").
@@ -182,22 +185,29 @@ highlights (open or not) plus the current one, so all occurrences update at once
       input, missing rules file is a no-op.
 - [x] Regression: a marked value is masked in the shadow copy and in a live request body. An allowlisted
       value is sent as is. The existing test suites still pass (`gateway/test_shadow_rules.py`,
-      `live-gateway/test_live_rules.py`; 81 gateway + 124 live-gateway tests OK, rerun 2026-11-29).
+      `live-gateway/test_live_rules.py`). Run them with
+      `MPG_DETECTOR=regex python3 -m unittest discover -s gateway -p 'test_*.py'` and
+      `MPG_DETECTOR=regex python3 -m unittest discover -s live-gateway -p 'test_*.py'`.
 
 ### 2. Plugin core (Kotlin)
 Done 2026-11-29. Usage, settings, architecture and code map: [`ide-plugin/README.md`](../ide-plugin/README.md).
 - [x] `BridgeProcess`: lazy start, `GeneralCommandLine` with the env (`MELLUM_KEY` from `PasswordSafe`,
-      `MPG_DETECTOR`, `MPG_CACHE`), request/response by `id` with a timeout (a timed-out bridge is killed,
-      it handles requests one at a time), restart on crash, kill on dispose, stderr to `Logger.debug` with the
-      key scrubbed. Requests escape every non-ASCII char as `\uXXXX` so lone surrogates survive and the
-      UTF-16 offsets line up. Owned by the app service `ScannerProvider`, which tests override with a fake.
+      `MPG_DETECTOR`, `MPG_CACHE`), `hello` handshake on every new process (protocol version, detector name),
+      request/response by `id`. Requests are sent one at a time (the bridge handles them one at a time), and
+      a request's timeout starts when it is sent, so a mark queued behind a long scan never times out; a
+      timed-out bridge is killed, and so is one working on a cancelled request. Restart on crash, kill on
+      dispose, stderr to `Logger.debug` with the key scrubbed (the settings key, or one inherited from the
+      IDE). Requests escape every non-ASCII char as `\uXXXX` so lone surrogates survive and the UTF-16
+      offsets line up. Owned by the app service `ScannerProvider`, which tests override with a fake.
 - [x] Settings `Configurable` (UI DSL v2) + `PersistentStateComponent` (no secrets in it; key in PasswordSafe).
       Checkout: setting, else `$COCOMELLUM_HOME`, else found at or above an open project.
 - [x] `SecretHighlightService` (project): highlighters on `DocumentMarkupModel` (every editor of the
       document, survive editor reopen), `SecretInfo` (value + source) in user data, snapshot per file so
       highlights come back if the document was unloaded, edit inside a highlight drops it.
-- [x] Text attribute keys (`COCOMELLUM_SECRET`, `COCOMELLUM_USER_SECRET`, Default + Darcula schemes),
-      `ColorSettingsPage`, gutter icon (first highlight per line), tooltip, error-stripe mark.
+- [x] Text attribute keys (`COCOMELLUM_SECRET`, `COCOMELLUM_USER_SECRET`) with colors for the bundled schemes
+      (Default, Light, Classic Light, Darcula, Dark, Islands Dark, Darcula Contrast) and fallback colors for any
+      other scheme (`SecretColors.fallback`), `ColorSettingsPage`, gutter icon (first highlight per line),
+      tooltip, error-stripe mark.
 
 ### 3. Actions and `plugin.xml`
 - [x] *Scan File for Secrets* (editor popup, Tools menu, <kbd>Ctrl+Alt+Shift+M</kbd>) and *Scan for
@@ -221,9 +231,11 @@ Done 2026-11-29. Usage, settings, architecture and code map: [`ide-plugin/README
 
 ### 5. Tests and demo
 - [x] `BasePlatformTestCase` with the fake scanner (`SecretHighlightTest`, `ScanSelectedFilesTest`,
-      `SettingsTest`) + `BridgeProcessTest` against the real bridge (skipped without it) +
-      `BridgeProcessStubTest` (stuck write, bad answer id, closed stdout: no hang, no leaked process).
-      26 tests pass (rerun 2026-11-29); `verifyPluginStructure` and `verifyPlugin` (local IDE 263) clean.
+      `SettingsTest`) + `WireFormatTest` (plain JUnit) + `BridgeProcessTest` against the real bridge (skipped
+      without it) + `BridgeProcessStubTest` (mark behind a slow scan, cancel, bad handshake, stuck write, bad
+      answer id, closed stdout, key scrubbing: no hang, no leaked process). Run them with
+      `cd ide-plugin && ./gradlew test --console=plain` (results in `build/test-results/test/`);
+      `verifyPluginStructure` and `verifyPlugin` (local IDE 263) were clean on 2026-11-29.
 - [~] `./gradlew buildPlugin` → `build/distributions/cocomellum-intellij-0.1.0.zip`. Not yet installed in
       the real IDE next to Air.
 - [ ] Demo script: open the demo repo → scan `config/app.yaml` → right-click a false positive → *Not a

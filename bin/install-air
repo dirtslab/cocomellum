@@ -5,8 +5,8 @@ Usage: bin/install-air ["Agent Name"] [launcher]   (restart the IDE afterwards)
     bin/install-air                                   "Co-Co Mellum" -> bin/gateway-acp (shadow copy)
     bin/install-air "Co-Co Mellum Live" gateway-live  the live gateway (notes/live-gateway.md)
 
-Merges one entry and points it at this checkout's bin/<launcher> (default gateway-acp). Other agents, and any
-"args"/"env" already on this entry (e.g. MELLUM_KEY), are kept.
+Merges one entry and points it at this checkout's bin/<launcher>, one of the bin/gateway-* scripts (default
+gateway-acp). Other agents, and any "args"/"env" already on this entry (e.g. MELLUM_KEY), are kept.
 """
 import json
 import os
@@ -17,19 +17,32 @@ name = sys.argv[1] if len(sys.argv) > 1 else "Co-Co Mellum"
 launcher_name = sys.argv[2] if len(sys.argv) > 2 else "gateway-acp"
 bin_dir = Path(__file__).resolve().parent
 launcher = bin_dir / launcher_name
-if "/" in launcher_name or launcher_name in ("", ".", "..", "install-air") or not launcher.is_file() \
+# Only the ACP launchers: the other scripts in bin/ (the IDE bridge, model-view) are not ACP agents.
+if not launcher_name.startswith("gateway-") or "/" in launcher_name or not launcher.is_file() \
         or not os.access(launcher, os.X_OK):
     sys.exit(f"install-air: no launcher {launcher_name!r} in {bin_dir} "
              f"(choose from: {', '.join(sorted(p.name for p in bin_dir.glob('gateway-*')))})")
 cfg_path = Path.home() / ".jetbrains" / "acp.json"
 
-cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
-cfg.setdefault("agent_servers", {}).setdefault(name, {})["command"] = str(launcher)
+try:
+    cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+except ValueError as e:
+    sys.exit(f"install-air: {cfg_path} is not valid JSON ({e}); fix or remove it first")
+servers = cfg.setdefault("agent_servers", {}) if isinstance(cfg, dict) else None
+entry = servers.setdefault(name, {}) if isinstance(servers, dict) else None
+if not isinstance(entry, dict):
+    sys.exit(f"install-air: unexpected shape in {cfg_path} (agent_servers.{name!r} must be an object); fix it first")
+entry["command"] = str(launcher)
 
 cfg_path.parent.mkdir(parents=True, exist_ok=True)
-# 0600 on creation: the file may later hold MELLUM_KEY in an "env" block.
-fd = os.open(cfg_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+# Written to a temp file and renamed (never a half-written config), mode 0600 every time: the entry's "env"
+# block may hold MELLUM_KEY or COPILOT_GITHUB_TOKEN.
+target = cfg_path.resolve()  # a symlinked acp.json (dotfiles) stays a symlink
+tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 with os.fdopen(fd, "w") as f:
     json.dump(cfg, f, indent=2, ensure_ascii=False)
     f.write("\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, target)
 print(f'{cfg_path}: "{name}" -> {launcher}')

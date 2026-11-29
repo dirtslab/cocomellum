@@ -6,7 +6,7 @@ CLI) that only ever works on a sanitized shadow copy of the repo, and restores r
 comes back.
 
 ```text
-JetBrains Air  ──ACP / stdio──▶  Co-Co Mellum   ──ACP / stdio──▶  Copilot CLI (copilot --acp --stdio)
+JetBrains Air  ──ACP / stdio──▶  Co-Co Mellum   ──ACP / stdio──▶  Copilot CLI (copilot-acp --acp --stdio)
    real repo                    (gateway-acp)                     shadow copy (<SECRET_N> only)
                                 mapping.json
 ```
@@ -37,8 +37,9 @@ local `~/.jetbrains/acp.json`.
 
 > **Rule:** stdout carries ACP messages only. Every log line goes to stderr or a log file, or the stream breaks.
 
-Traffic logs: `~/.cache/mpg/logs/acp-*.jsonl` (mode 0600, they hold real unsanitized traffic). Summary of the
-newest one: `python3 gateway/acp_log_summary.py`.
+Traffic logs: `acp-<time>-<pid>.jsonl` in `$MPG_LOGS`, else `$MPG_CACHE/logs` (default `~/.cache/mpg/logs`; dir
+0700, files 0600, they hold real unsanitized traffic). Summary of the newest one (the live gateway's
+`acp-live-*.jsonl` in the same dir are not picked): `python3 gateway/acp_log_summary.py [LOG]`.
 
 Code: `gateway/acp_proxy.py` (transport, `--transparent` = step 1 behaviour), `gateway/acp_gateway.py` (privacy
 rules), `gateway/shadow.py` (shadow copy, sync), `gateway/sandbox.py` (bwrap around the agent). Test without the
@@ -54,7 +55,8 @@ Requirements: `bwrap` (bubblewrap) and a GitHub login for Copilot, either `gh au
 Copilot's own keyring login.
 
 Env vars: `MPG_CACHE` (default `~/.cache/mpg`), `MPG_DETECTOR` (a `starter/detectors.py` key, default `regex`),
-`MPG_PERMIT_ALLOW_ALL=1` (lift the allow-all block), `MPG_ACP_LOG` (log path), `MPG_SANDBOX=0` (no sandbox),
+`MPG_PERMIT_ALLOW_ALL=1` (lift the allow-all block), `MPG_LOGS` (log dir), `MPG_ACP_LOG` (log path),
+`MPG_SANDBOX=0` (no sandbox; the agent then starts in `$MPG_CACHE/shadow`, not in the gateway's cwd),
 `MPG_SANDBOX_RO`/`MPG_SANDBOX_RW` (extra paths for the sandbox), `COPILOT_GITHUB_TOKEN`.
 
 ## Overview
@@ -63,9 +65,9 @@ Env vars: `MPG_CACHE` (default `~/.cache/mpg`), `MPG_DETECTOR` (a `starter/detec
 |------|------|------|----------|
 | 0 | Pick downstream agent | ~10 min | ✅ done (Copilot CLI) |
 | 1 | Transparent logging proxy | ~1 h | ✅ done |
-| 2 | Shadow workspace + seal off the real repo | ~1.5–2 h | ✅ done (Air check pending) |
+| 2 | Shadow workspace + seal off the real repo | ~1.5–2 h | ✅ done (checked in Air) |
 | 3 | Restore on the way back (streaming-safe) | ~1–1.5 h | ✅ done (Air check pending) |
-| 4 | Warn before a secret in the prompt reaches Copilot | ~1–1.5 h | Feature |
+| 4 | Secrets in the prompt never reach Copilot | ~1–1.5 h | ✅ silent masking done (Air check pending); dialog open |
 | 5 | Sync edits back to the real repo | ~1–1.5 h | ✅ done (Air check pending) |
 | 6 | Mellum within rate limits | ~1 h | Robustness |
 | 7 | Session lifecycle and edge cases | if time | Robustness |
@@ -73,8 +75,10 @@ Env vars: `MPG_CACHE` (default `~/.cache/mpg`), `MPG_DETECTOR` (a `starter/detec
 
 **Minimum viable bonus:** steps 0–3 and 5.
 
-Second mode, not started: proxy the LLM API instead of wrapping the agent (OpenAI-compatible endpoint,
-streaming, Copilot BYOK). Plan in [`llm-api-proxy-plan.md`](llm-api-proxy-plan.md).
+Second mode, built: [`live-gateway/`](../live-gateway/README.md) (**Co-Co Mellum Live**, `bin/gateway-live`). Copilot
+works on the real repo, and a local HTTPS proxy masks Copilot's own model requests and restores the streamed
+answers; see [`live-gateway.md`](live-gateway.md). The earlier plan for an OpenAI-compatible BYOK endpoint,
+[`llm-api-proxy-plan.md`](llm-api-proxy-plan.md), was not built and is kept as history.
 
 ---
 
@@ -89,8 +93,8 @@ nothing for more than 2 minutes.
 
 ## 1. Transparent logging proxy · ✅
 
-- [x] `gateway/acp_proxy.py`: spawn the downstream agent, relay JSON lines both ways, `handle()` hook for
-      later steps.
+- [x] `gateway/acp_proxy.py`: spawn the downstream agent, relay JSON lines both ways; its `Router` hands every
+      message to `Gateway.from_air` / `Gateway.from_agent` (`gateway/acp_gateway.py`) for the later steps.
 - [x] Log every message with its direction (`AIR→AGENT`, `AGENT→AIR`) to JSONL; `gateway/acp_log_summary.py`.
 - [x] `bin/gateway-acp` launcher and `acp.json` entry.
 - [x] Full chat turn in Air through the proxy, traffic log captured.
@@ -132,15 +136,26 @@ One turn ("change the createError error text") produced: `initialize`, `session/
       `.idea`, symlinks, files > 5 MB. Built once per repo per gateway process.
 - [x] Real path → shadow path in **every** `AIR→AGENT` string, both the path Air sends and its realpath, whole
       path components only (`/repo` doesn't match `/repo2`). `sessionId → workspace` table kept.
-- [x] All `mcpServers` dropped from `session/new` and `session/load` (Air only sends `jetbrains_air_ide`).
-- [x] Permission requests with paths outside the shadow dir (and outside Air's `additionalRoots` skill dirs) are
-      answered `reject_once` by the gateway and never reach Air; Air gets a "Co-Co Mellum: blocked …" line.
+- [x] All `mcpServers` dropped from every Air → agent message (Air only sends `jetbrains_air_ide`, in
+      `session/new` and `session/load`). The shadow is also built for the unstable `session/fork` and
+      `session/resume`; any of these four without a `cwd` gets an error.
+- [x] Air's `fs` and `terminal` client capabilities are hidden from the agent in `initialize`, and any `fs/*` or
+      `terminal/*` request from the agent gets an error and never reaches Air: Air would run it on the real
+      repo and send the real content back unmasked. Copilot never uses them (finding 1); other agents might.
+- [x] Permission requests with paths outside the shadow dir (and outside the session's own `additionalRoots`
+      skill dirs) are answered `reject_once` by the gateway and never reach Air; Air gets a "Co-Co Mellum:
+      blocked …" line. Relative paths count from the shadow dir (`../../maps/x.json` is outside), paths starting
+      with `~` or `$` are outside, and an `additionalRoots` entry that covers `$HOME` or the cache, or lies inside
+      the cache, is ignored.
 - [x] `allow_all` decided: **blocked**. `session/set_config_option allow_all=on` and the `/allow-all`, `/yolo`,
       `/permissions` commands get an error, and those commands are removed from Air's command list.
       `MPG_PERMIT_ALLOW_ALL=1` lifts it.
 - [x] Detector: `starter/detectors.py` `regex` by default (no Mellum yet).
 - [x] Failing to build the shadow (missing `cwd`, `cwd` containing the cache) returns an error to Air; the real
-      `cwd` is never forwarded as a fallback.
+      `cwd` is never forwarded as a fallback, and the failed folder is not kept for path rewriting.
+- [x] Fail closed in the transport: with the privacy rules on, a line that isn't a JSON object is dropped, and a
+      message the rules fail on is never forwarded (a request gets an error reply, a response becomes an error
+      response, so nobody waits forever). When either side of the relay ends, the agent is stopped.
 - [x] The downstream agent gets the gateway's environment minus `MELLUM_*`, `MPG_*`, `GATEWAY_*`: Copilot runs
       `env` unprompted, so it would otherwise see `MELLUM_KEY` once it is set in `acp.json`.
 - [x] Check in Air: shadow built, `cwd` rewritten, `jetbrains_air_ide` dropped, and
@@ -179,7 +194,8 @@ Verified live (Copilot CLI 1.0.117, through `bin/gateway-acp`, token from `gh`):
 - `cat ../../maps/*.json` → "No such file or directory"; the cache dir inside contains only `agent` and `shadow`.
 - `env | grep -c GITHUB` → `0`, and the token is in no log.
 - A normal edit still syncs with the real secret kept.
-- 3 offline tests (`SandboxTest`).
+- Offline tests: `gateway/test_sandbox.py` (the bwrap view, also with the real bwrap when it can run) and
+  `SandboxTest` in `gateway/test_acp_gateway.py` (token and home handling).
 
 - [ ] For real use, set a fine-grained token with only the "Copilot Requests" permission as `COPILOT_GITHUB_TOKEN`
       in the local `~/.jetbrains/acp.json` `env`, instead of the broad `gh` token (scopes `repo`, `gist`, …).
@@ -217,7 +233,9 @@ Verified live (Copilot CLI 1.0.117, through `bin/gateway-acp`, token from `gh`):
 - [x] Shadow paths → real paths as a plain substring of the path **without** the leading `/` (also covers git
       diffs `a/home/...`), restored to the path as Air spelled it (symlinks included). Covers finding 5,
       `sessions[].cwd` in `session/list` results, and permission requests shown to Air.
-- [x] Offline tests: `python3 -m unittest discover -s gateway -p 'test_acp_*.py' -v` (12 tests for steps 2–3).
+- [x] Offline tests (steps 2–5, the proxy, and `bin/gateway-acp` with a fake agent):
+      `MPG_DETECTOR=regex python3 -m unittest discover -s gateway -p 'test_acp_*.py' -v`; the whole `gateway/`
+      suite: `MPG_DETECTOR=regex python3 -m unittest discover -s gateway -p 'test_*.py'`.
 - [ ] Check in Air, 📸 screenshot for the demo.
 
 **Done when:** Air's chat, tool cards and diffs show real values and real paths while the agent log shows only
@@ -229,44 +247,34 @@ Demo prompt that works: `Run exactly this shell command and nothing else: pwd &&
 with two lines: the directory printed by pwd, and the last line of the yaml output, both copied character for
 character.` Copilot refuses prompts that mention `.env` contents or name a key type ("Stripe key").
 
-## 4. Warn before a secret in the prompt reaches Copilot · ~1–1.5 h
+## 4. Secrets in the prompt never reach Copilot · ✅ silent masking (dialog: open question)
 
-Decision: secrets the user types or pastes are **not** masked silently. A user may want to pass one on
-purpose, so the gateway asks instead of blocking.
+Done (2026-11-29): **silent masking**. Before `session/prompt` is forwarded, the gateway masks the text blocks and
+the text of attached files and selections (`resource.text`) with `Workspace.mask_text`, exactly like the shadow
+copy: the user's secrets, detector hits minus the allowlist, every value already in the mapping, and literal
+`<SECRET_N>` text. New values get new placeholders, saved to the mapping, so the reply shows the real value in Air
+and the agent's edits restore at sync (step 5). Paths in `resource` / `resource_link` URIs that point into the real
+repo are rewritten to the shadow copy like every other string. Attachments without text (a `blob`) can't be
+checked and are left out, and so is a block of a type ACP doesn't define. Air gets one line: "🔒 masked N value(s) in your prompt before sending it to the agent",
+plus the attachments left out. If masking fails (detector error, corrupt rules file), the prompt is refused with an
+error and nothing reaches the agent. Images and audio blocks are passed on unchanged.
 
-How: to Air, the gateway *is* the agent, and an ACP agent may send `session/request_permission` while Air waits
-on `session/prompt`. Air renders it as a dialog in the chat, like Copilot's "Access paths outside trusted
-directories" prompt in step 1. Known values matter more since step 3: Air now shows real values, which are
-exactly what a user would paste back.
+- [x] Mask typed text and attached text; rewrite attachment paths; leave out blobs; notice in Air; fail closed.
+- [x] Offline tests (`GatewayTest.test_prompt_*` in `gateway/test_acp_gateway.py`, and `SmokeTest` in
+      `gateway/test_acp_tools.py` through `bin/gateway-acp`).
+- [ ] Check in Air: attach a file in Air and read the log to confirm the `resource` block format matches.
+
+Open product question: a **dialog** instead of silent masking, so a user can send a typed secret on purpose. To Air
+the gateway *is* the agent, and an ACP agent may send `session/request_permission` while Air waits on
+`session/prompt`; Air renders it like Copilot's "Access paths outside trusted directories" prompt. The sketch, if
+the team wants it:
 
 - [ ] **Spike in Air first:** does Air render a permission request for a tool call the gateway made up, show our
-      option names, and accept four options? Fallback: two options (`allow_once` "Send as is" /
-      `reject_once` "Mask and send"), or mask and post a notice line.
-- [ ] On `session/prompt`, find secrets in the **typed text**: values already in the session's mapping (whole
-      tokens, minimum length, so `app` or `1234` don't fire) plus detector hits (`MPG_DETECTOR`).
-- [ ] If there are any, hold the prompt. Send Air a `session/update` `tool_call` (kind `other`, title
-      "Co-Co Mellum: possible secrets in your message", content listing each finding with a short preview),
-      then `session/request_permission` for that tool call with options:
-      `send` "Send as is" (`allow_once`), `send_always` "Send as is, don't ask again this session"
-      (`allow_always`), `mask` "Replace with placeholders" (`allow_once`), `cancel` "Don't send"
-      (`reject_once`).
+      option names, and accept four options (`send` "Send as is", `send_always` "Send as is, don't ask again
+      this session", `mask` "Replace with placeholders", `cancel` "Don't send")?
 - [ ] **Don't wait inside `from_air`:** Air's answer comes back on the same AIR→AGENT pump, so waiting there
-      deadlocks. Park the prompt; release it when the answer to our request id arrives.
-- [ ] Outcomes:
-      - send: forward unchanged
-      - mask: new values get new placeholders, saved to the mapping so restoring and step 5 work
-      - cancel: answer the `session/prompt` with `stopReason: "cancelled"`
-      - `session/cancel` while waiting: same as cancel
-      Finally, update the tool call to `completed`/`failed` so Air's card closes.
-- [ ] **Attached files and selections** (`resource` blocks; Copilot advertises `embeddedContext: true`) from inside
-      the project: mask silently and rewrite their paths. The agent sees those files masked in the shadow
-      anyway, so a dialog per attachment would be noise. First attach a file in Air and read the log to learn
-      the block format.
-- ~~Sanitize the content Air returns for `fs/read_text_file`~~: Copilot never calls it (finding 1).
-
-**Done when:** pasting a key into the prompt brings up a Co-Co Mellum dialog in Air; "Send as is" delivers it
-unchanged, "Replace with placeholders" delivers `<SECRET_N>` while Air's chat shows the real value in the reply,
-and "Don't send" ends the turn without Copilot seeing anything.
+      deadlocks. Park the prompt; release it when the answer to our request id arrives. `session/cancel` while
+      waiting counts as cancel; afterwards update the tool call to `completed`/`failed` so Air's card closes.
 
 ## 5. Sync edits back to the real repo · ✅
 
@@ -280,9 +288,14 @@ and "Don't send" ends the turn without Copilot seeing anything.
 - [x] Safety: a file is **skipped with a ⚠️ line in Air** instead of written when
       - the real file changed during the turn (conflict)
       - a new shadow file would overwrite a real file that was never in the copy (e.g. one skipped for size)
-      - it contains an unknown placeholder or a damaged one (`<SECRET_` without number or `>`)
-      Skipped dirs (`.git`, `node_modules`, …) and symlinks are never synced.
-- [x] 8 offline tests in `gateway/test_acp_gateway.py` (20 in total).
+      - it contains an unknown placeholder or a damaged one (`<SECRET_` and a number without the closing `>`)
+      that the real file doesn't already contain
+      Skipped dirs (`.git`, `node_modules`, …) and symlinks are never synced. Literal `<SECRET_N>` text already in
+      a real file (a README) has a placeholder of its own that restores to the literal, so it syncs unchanged.
+- [x] Errors never hide what was synced: a file whose real path goes through a symlinked directory is not
+      touched, and it, a failed write or delete, and a failure to apply changed user rules are listed as
+      "⚠️ sync error: …" in the same Air line as the files that were synced.
+- [x] Offline tests: `SyncTest` in `gateway/test_acp_gateway.py` (command in step 3).
 - [ ] Check in Air.
 
 **Done when:** the agent edits a config file containing a secret, and the real file has the edit plus the
@@ -296,7 +309,8 @@ has `<SECRET_1>`, and the agent side of the log had 0 real secrets.
   on with the real path). With `allow_all` blocked, the user clicks once per edit in Air; Air's "allow always"
   option, if offered, avoids that.
 - **A skipped file stays different** between shadow and real repo; it is reported again at the end of every turn
-  until the shadow is rebuilt (new gateway process). Re-syncing the shadow from the real repo mid-session is
+  until the shadow is rebuilt (new gateway process). The rebuild discards the agent's unsynced change, so the ⚠️
+  line names the shadow file to copy it from first. Re-syncing the shadow from the real repo mid-session is
   step 6 ("re-sanitize only files whose hash changed").
 - **Edits made after the last turn ended** (none expected; Copilot only works during a turn) would wait for the
   next turn's sync. `session/close` sync is in step 7.
@@ -316,14 +330,15 @@ has `<SECRET_1>`, and the agent side of the log had 0 real secrets.
 - [ ] Multiple sessions (one shadow dir each); `session/list` / `session/load` round trips keep the mapping.
 - [ ] Cancel mid-turn (`session/cancel`), downstream crash.
 - `terminal/*` is not used by Copilot: its shell runs inside the agent with the shadow `cwd`, which is safe as
-  long as the real path never leaks to it (step 2).
+  long as the real path never leaks to it (step 2). The gateway refuses `fs/*` and `terminal/*` anyway (step 2).
 
 ## 8. Demo prep · ~1 h
 
 - [ ] Demo repo with a `.env`, an internal host in YAML, an IBAN in a fixture, and a decoy
       (`pk_live` key or a hash).
 - [ ] Script: ask for a refactor → real diff in Air → agent-side log full of placeholders.
-- [ ] README section with the `acp.json` snippet.
+- [x] The `acp.json` entry: [`air/acp.json`](../air/acp.json), written by `bin/install-air`, described in
+      "Setup" above and listed in `AGENTS.md`.
 
 ## User rules from the IDE plugin · ✅ (offline tests; not yet checked in Air)
 
@@ -352,10 +367,11 @@ How `gateway/shadow.py` uses the file:
   never touched, and the rewrite isn't synced back as an agent edit.
 - A mark made in the IDE therefore reaches the agent at the end of the current turn, without restarting
   `gateway-acp`.
-- A corrupt rules file raises, and the build or sync fails and is reported in Air (fail closed). No rules
-  file means no user rules.
+- A corrupt rules file fails closed: `session/new` gets an error (no shadow is built), a prompt is refused (it
+  can't be masked), and at turn end the agent's edits are still synced while the rules error is listed in
+  Air's sync line. No rules file means no user rules.
 
-Tests: `gateway/test_shadow_rules.py` (9). The `starter/` image and the score are not affected.
+Tests: `gateway/test_shadow_rules.py` (command in step 3). The `starter/` image and the score are not affected.
 
 - [ ] Check in Air: mark a value in the IDE during a session; after the turn, the agent-side log shows
       `<SECRET_N>` for it (and the plain value for an allowlisted one).

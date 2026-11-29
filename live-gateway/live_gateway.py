@@ -9,8 +9,9 @@ No shadow copy: Copilot works on the real repo, and the privacy work happens one
 model traffic (live_mitm.py). This side only
   * starts an in-place repo scan at session/new / session/load (so the first model call already knows the
     repo's secrets; the proxy waits on the ScanGate),
-  * adds one notice line per turn: model calls, masked secrets, blocked telemetry, the scan, and a warning
-    when a finished turn made no model call through the proxy (Copilot bypassing it),
+  * adds one notice line per turn: model calls, masked secrets, blocked telemetry, the scan, and warnings
+    when a finished turn made no model call through the proxy (Copilot bypassing it), when the project's
+    vault can't be opened (its requests are then refused) and when the sandboxed agent can't edit the repo,
   * starts the proxy and Copilot with HTTPS_PROXY / NODE_EXTRA_CA_CERTS, sandboxed (live_sandbox.py).
 Every ACP message is relayed unchanged; nothing to restore here, Copilot only ever receives restored text.
 
@@ -35,10 +36,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(1, str(Path(__file__).resolve().parent.parent / "gateway"))  # shared ACP/sandbox/shadow modules
 import live_sandbox  # noqa: E402
+import rules  # noqa: E402
 from acp_gateway import AGENT, AIR, Out, chunk  # noqa: E402
 from acp_proxy import (AGENT_TO_AIR, AIR_TO_AGENT, LINE_LIMIT, SCRUBBED_ENV_PREFIXES, Router,  # noqa: E402
-                       StdinReader, TrafficLog, pump)
-from live_vault import PLACEHOLDER, ScanGate, Vault, VaultSet, _write_private  # noqa: E402
+                       StdinReader, TrafficLog, exit_now, log_dir, pump, stop_agent)
+from live_vault import PLACEHOLDER, ScanGate, Vault, VaultSet  # noqa: E402
 from sandbox import SandboxError  # noqa: E402
 
 PREFIX = "🔒 Co-Co Mellum Live:"
@@ -71,18 +73,58 @@ def _plural(n: int, word: str) -> str:
     return f"{n} {word}" + ("" if n == 1 else "s")
 
 
-class _Gate(ScanGate):
-    """The ScanGate, also callable as gate(timeout): the spec describes the proxy's hook as a callable,
-    the interface as an object with wait(); this fits either."""
+class ProjectVaults(VaultSet):
+    """The VaultSet, failing closed for a project whose vault can't be opened (a corrupt rules or vault
+    file). VaultSet.for_root then raises and registers nothing, so resolve() would hand that project's
+    requests the no-project vault, which knows none of its secrets. Here the sessions of such a project, and
+    every request not tied to a working project while one is broken, resolve to None: the proxy refuses them."""
 
-    def __call__(self, timeout: float) -> bool:
-        return self.wait(timeout)
+    def __init__(self, *args, **kwargs):
+        self._broken: set[str] = set()          # real paths whose vault failed to open
+        self._session_ok: dict[str, bool] = {}  # sessionId → its project's vault opened
+        super().__init__(*args, **kwargs)
+
+    def for_root(self, root) -> Vault:
+        real = os.path.realpath(root)
+        try:
+            v = super().for_root(root)
+        except Exception:
+            with self._lock:
+                self._broken.add(real)
+            raise
+        with self._lock:
+            self._broken.discard(real)  # fixed since: a new session of it works again
+        return v
+
+    def bind_session(self, session_id: str, root) -> Vault:
+        try:
+            v = super().bind_session(session_id, root)
+        except Exception:
+            with self._lock:
+                self._session_ok[session_id] = False
+            raise
+        with self._lock:
+            self._session_ok[session_id] = True
+        return v
+
+    def resolve(self, ids=()) -> Vault | None:
+        with self._lock:
+            for i in ids:
+                ok = self._session_ok.get(i)
+                if ok is False:
+                    return None
+                if ok:
+                    return super().resolve([i])
+            return None if self._broken else super().resolve(ids)
 
 
 class LiveGateway:
-    def __init__(self, vault, stats, scan_gate, note=lambda text: None):
+    def __init__(self, vault, stats, scan_gate, note=lambda text: None, can_see=None):
         self.vault, self.stats, self.gate = vault, stats, scan_gate
         self.note = note                                   # writes to the traffic log
+        self.can_see = can_see                             # sandbox on: path → agent can work there
+        self.broken: dict[str, Exception] = {}             # sessionId → why its project vault didn't open
+        self.sandbox_warned: set[str] = set()              # sessions told their repo is outside the sandbox
         self.pending_new: dict = {}                        # session/new request id → scan key
         self.prompts: dict = {}                            # session/prompt request id → (sessionId, snapshot)
         self.session_root: dict[str, str] = {}             # sessionId → scan key (real path of cwd)
@@ -131,14 +173,27 @@ class LiveGateway:
 
     def _bind(self, sid: str, key: str) -> None:
         """sessionId → project, here for the notices and in the VaultSet for the proxy (Copilot sends the
-        same id in its request headers)."""
+        same id in its request headers). A vault that can't be opened is reported, not raised: ProjectVaults
+        then refuses the session's requests, and every turn notice says so."""
         self.session_root[sid] = key
         if hasattr(self.vault, "bind_session"):
-            self.vault.bind_session(sid, key)
+            try:
+                self.vault.bind_session(sid, key)
+                self.broken.pop(sid, None)
+            except Exception as e:
+                self.broken[sid] = e
+                msg = f"live gateway: cannot open the vault of {key} for session {sid}: {e!r}; its requests are refused"
+                log_err(msg)
+                self.note(msg)
+        if self.can_see and not self.can_see(key):
+            log_err(f"live gateway: {key} is outside $HOME and MPG_SANDBOX_RW: the sandboxed agent can't edit it")
 
     def _scan_text(self, sid: str) -> str | None:
         key = self.session_root.get(sid)
         if key is None or sid in self.scan_reported:
+            return None
+        if sid in self.broken:  # the scan failed the same way; its "detector only" text would be wrong
+            self.scan_reported.add(sid)
             return None
         with self._lock:
             result = self.scans.get(key)
@@ -152,7 +207,7 @@ class LiveGateway:
 
     # ── turn notice ────────────────────────────────────────────────────────────────────────────────
 
-    def _turn_notice(self, sid: str, before: dict, result) -> Out | None:
+    def _turn_notice(self, sid: str, before: dict, result) -> Out:
         after = self.stats.snapshot()
         d = {k: int(after.get(k, 0)) - int(before.get(k, 0)) for k in STAT_KEYS}
         new = sorted(set(after.get("placeholders", [])) - set(before.get("placeholders", [])), key=_ph_key)
@@ -170,13 +225,21 @@ class LiveGateway:
         if d["telemetry_blocked"]:
             parts.append(f"telemetry blocked {d['telemetry_blocked']}×")
         if d["failed_closed"]:
-            parts.append(f"⚠️ {_plural(d['failed_closed'], 'request')} not sent (masking failed)")
+            parts.append(f"⚠️ {_plural(d['failed_closed'], 'request')} not sent (failed closed)")
         if d["upstream_errors"]:
             parts.append(_plural(d["upstream_errors"], "upstream error"))
         text = ", ".join(parts) + "."
+        if sid in self.broken:
+            text += (f" ⚠️ this project's vault could not be opened ({self.broken[sid]}); the gateway refuses "
+                     f"its model requests until that is fixed.")
         scan = self._scan_text(sid)
         if scan:
             text += " " + scan[0].upper() + scan[1:]
+        root = self.session_root.get(sid)
+        if self.can_see and root and sid not in self.sandbox_warned and not self.can_see(root):
+            self.sandbox_warned.add(sid)
+            text += (f" ⚠️ {root} is outside $HOME and not in MPG_SANDBOX_RW, so the sandboxed Copilot can't "
+                     f"edit it; add it to MPG_SANDBOX_RW in acp.json.")
         stop = result.get("stopReason") if isinstance(result, dict) else None
         if stop == "end_turn" and d["model_calls"] <= 0:
             text += " ⚠️ no model call went through the gateway this turn; Copilot may be bypassing the proxy."
@@ -208,16 +271,18 @@ class LiveGateway:
     async def from_agent(self, msg: dict) -> list[Out]:
         out: list[Out] = []
         if "method" not in msg and "id" in msg:  # a response to an Air request
-            try:
-                key = self.pending_new.pop(msg["id"], None)
-                result = msg.get("result")
-                if key and isinstance(result, dict) and isinstance(result.get("sessionId"), str):
+            result = msg.get("result")
+            key = self.pending_new.pop(msg["id"], None)
+            if key and isinstance(result, dict) and isinstance(result.get("sessionId"), str):
+                try:
                     self._bind(result["sessionId"], key)
+                except Exception as e:  # bookkeeping only: never stop the relay for it
+                    log_err(f"live gateway: binding session {result['sessionId']} failed: {e!r}")
+                    self.note(f"live gateway: binding session {result['sessionId']} failed: {e!r}")
+            try:
                 turn = self.prompts.pop(msg["id"], None)
                 if turn:  # turn over (any stopReason, also an error): the notice goes before the result
-                    n = self._turn_notice(turn[0], turn[1], result)
-                    if n:
-                        out.append(n)
+                    out.append(self._turn_notice(turn[0], turn[1], result))
             except Exception as e:
                 log_err(f"live gateway: turn notice failed: {e!r}")
                 self.note(f"live gateway: turn notice failed: {e!r}")
@@ -253,7 +318,7 @@ def trust_bundle(base: dict, ca_cert: Path) -> Path:
         return ca_cert
     pem = Path(extra).read_bytes()
     bundle = Path(ca_cert).with_name("bundle.pem")
-    _write_private(bundle, pem.rstrip(b"\n") + b"\n" + Path(ca_cert).read_bytes())
+    rules.write_private(bundle, pem.rstrip(b"\n") + b"\n" + Path(ca_cert).read_bytes())
     return bundle
 
 
@@ -270,9 +335,9 @@ async def run(downstream: list[str], log: TrafficLog) -> int:
         log.note(f"refusing to start: {why}")
         return 1
 
-    cache = Path(os.environ.get("MPG_CACHE", Path.home() / ".cache/mpg"))
+    cache = rules.cache_dir()
     try:
-        vault = VaultSet(cache / "live" / "vaults")  # one vault per project; validates MPG_DETECTOR (no mellum)
+        vault = ProjectVaults(cache / "live" / "vaults")  # one vault per project; validates MPG_DETECTOR (no mellum)
     except ValueError as e:
         return refuse(str(e))
     telemetry = os.environ.get("MPG_LIVE_TELEMETRY", "block")
@@ -285,11 +350,11 @@ async def run(downstream: list[str], log: TrafficLog) -> int:
 
     from live_mitm import LiveProxy, Stats  # here, so the ACP side imports without the proxy module
 
-    stats, gate = Stats(), _Gate()
-    log_dir = Path(os.environ.get("MPG_LOGS") or cache / "logs")
+    stats, gate = Stats(), ScanGate()
+    logs = log_dir()
     upstream = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or None
     try:
-        proxy = LiveProxy(vault, stats, ca_dir=cache / "live" / "ca", log_dir=log_dir,
+        proxy = LiveProxy(vault, stats, ca_dir=cache / "live" / "ca", log_dir=logs,
                           token=secrets.token_urlsafe(24), telemetry=telemetry, scan_gate=gate,
                           upstream_proxy=upstream, scan_wait=scan_wait)
         proxy.ca.ensure()
@@ -310,11 +375,11 @@ async def run(downstream: list[str], log: TrafficLog) -> int:
             log.note(f"cannot bundle NODE_EXTRA_CA_CERTS with the gateway CA ({e!r}); trusting the gateway CA only")
             log_err(f"WARNING: NODE_EXTRA_CA_CERTS not kept for the agent: {e}")
         env = downstream_env(dict(os.environ), proxy.proxy_url, trust)
-        argv = downstream
+        argv, can_see = downstream, None
         if os.environ.get("MPG_SANDBOX", "1") != "0":
             try:
                 # A custom log dir is hidden too, unless it is $HOME or above (that would hide the repo).
-                hide = [log.path] + ([log_dir] if not Path.home().is_relative_to(log_dir) else [])
+                hide = [log.path] + ([logs] if not Path.home().is_relative_to(logs) else [])
                 argv, env, notes = live_sandbox.wrap(downstream, env, cache, trust, hide=hide)
             except SandboxError as e:
                 return refuse(str(e))
@@ -322,10 +387,12 @@ async def run(downstream: list[str], log: TrafficLog) -> int:
             for n in notes:
                 log.note(f"sandbox: {n}")
             log_err("agent sandboxed with bwrap")
+            can_see = live_sandbox.agent_can_write
         else:
             log.note("sandbox OFF (MPG_SANDBOX=0): the agent can read the vault, the CA key and your credentials")
             log_err("WARNING: sandbox off (MPG_SANDBOX=0)")
-        return await _relay(argv, downstream, env, log, LiveGateway(vault, stats, gate, note=log.note))
+        gateway = LiveGateway(vault, stats, gate, note=log.note, can_see=can_see)
+        return await _relay(argv, downstream, env, log, gateway)
     finally:
         proxy.stop()
         log.note(f"proxy stats: {stats.snapshot()}")
@@ -368,19 +435,10 @@ async def _relay(argv: list[str], downstream: list[str], env: dict, log: Traffic
     down = asyncio.create_task(pump(AGENT_TO_AIR, proc.stdout, router))
 
     done, _ = await asyncio.wait({up, down}, return_when=asyncio.FIRST_COMPLETED)
-    if up in done:
-        # Air closed our stdin: close the agent's, give it a moment, then make sure it is gone.
-        log.note("Air closed stdin")
-        if proc.stdin and not proc.stdin.is_closing():
-            proc.stdin.close()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=3)
-        except asyncio.TimeoutError:
-            proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3)
-            except asyncio.TimeoutError:
-                proc.kill()
+    # Whichever side ended (Air closed our stdin, the agent its stdout, or a pump failed), the agent must not
+    # outlive the relay: with its stdin still open it would keep running, and proc.wait() below never return.
+    log.note("Air closed stdin" if up in done else "agent output ended")
+    await stop_agent(proc)
     # Flush whatever the agent still had to say, then stop.
     try:
         await asyncio.wait_for(down, timeout=3)
@@ -408,8 +466,7 @@ def main() -> int:
         ap.error("--downstream needs a command")
 
     # Same log dir as the proxy's log (run()), so MPG_CACHE / MPG_LOGS move both (and tests never touch ~).
-    log_dir = Path(os.environ.get("MPG_LOGS") or Path(os.environ.get("MPG_CACHE", Path.home() / ".cache/mpg")) / "logs")
-    log_path = args.log or log_dir / f"acp-live-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.jsonl"
+    log_path = args.log or log_dir() / f"acp-live-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.jsonl"
     log = TrafficLog(Path(log_path))
     try:
         return asyncio.run(run(args.downstream, log))
@@ -420,4 +477,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    exit_now(main())

@@ -44,4 +44,7 @@ intellijPlatform {
 tasks.test {
     inputs.files(fileTree("../gateway") { include("*.py") }, file("../starter/detectors.py"))
         .withPropertyName("gatewayPython").withPathSensitivity(PathSensitivity.RELATIVE)
+    // A fake key in the test JVM's environment, as an IDE started from a shell that sourced .env has a real one:
+    // BridgeProcessStubTest checks that a key the bridge inherits is scrubbed. It also hides a real key from the tests.
+    environment("MELLUM_KEY", "inherited-fake-key-1234")
 }

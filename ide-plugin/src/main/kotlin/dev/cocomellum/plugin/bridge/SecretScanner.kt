@@ -68,11 +68,14 @@ class ScannerException(message: String, val kind: Kind = Kind.BRIDGE_ERROR, caus
         /** The bridge answered ok:false (detector error, invalid value, ...). */
         BRIDGE_ERROR,
 
+        /** The bridge speaks another protocol version, or lacks the configured detector (found at start by `hello`). */
+        BAD_SETUP,
+
         /** The bridge died or did not answer in time. */
         BRIDGE_CRASHED,
         TIMEOUT,
     }
 
     /** Problems the user fixes in the settings. */
-    val isSetupProblem: Boolean get() = kind == Kind.BRIDGE_MISSING || kind == Kind.PYTHON_NOT_FOUND
+    val isSetupProblem: Boolean get() = kind == Kind.BRIDGE_MISSING || kind == Kind.PYTHON_NOT_FOUND || kind == Kind.BAD_SETUP
 }

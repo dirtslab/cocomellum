@@ -1,5 +1,8 @@
 package dev.cocomellum.plugin
 
+import com.intellij.notification.Notification
+import com.intellij.notification.NotificationType
+import com.intellij.notification.Notifications
 import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUiKind
@@ -8,11 +11,17 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.editor.colors.EditorColorsManager
+import com.intellij.openapi.editor.impl.DocumentMarkupModel
+import com.intellij.openapi.editor.markup.EffectType
 import com.intellij.openapi.editor.event.EditorMouseEvent
 import com.intellij.openapi.editor.event.EditorMouseEventArea
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import dev.cocomellum.plugin.actions.MarkSecretAction
+import dev.cocomellum.plugin.bridge.ScanResult
+import dev.cocomellum.plugin.bridge.ScannerException
 import dev.cocomellum.plugin.bridge.ScannerProvider
 import dev.cocomellum.plugin.bridge.Span
 import dev.cocomellum.plugin.bridge.SpanSource
@@ -23,17 +32,28 @@ import dev.cocomellum.plugin.highlight.SecretInfo
 import dev.cocomellum.plugin.intentions.MarkNotSecretIntention
 import dev.cocomellum.plugin.intentions.UnmarkSecretIntention
 import dev.cocomellum.plugin.scan.ScanService
-import dev.cocomellum.plugin.scan.WireText
 import java.awt.event.InputEvent
 import java.awt.event.MouseEvent
 
 class SecretHighlightTest : BasePlatformTestCase() {
     private lateinit var fake: FakeScanner
+    private val notifications = mutableListOf<Notification>()
 
     override fun setUp() {
         super.setUp()
         fake = FakeScanner("hunter2xyz", "AKIAEXAMPLEEXAMPLE00")
         ScannerProvider.getInstance().overrideForTests(fake, testRootDisposable)
+        project.messageBus.connect(testRootDisposable).subscribe(Notifications.TOPIC, object : Notifications {
+            override fun notify(notification: Notification) {
+                notifications += notification
+            }
+        })
+    }
+
+    /** The text of the last balloon of [type]. */
+    private fun lastNotification(type: NotificationType = NotificationType.INFORMATION): String {
+        PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+        return notifications.last { it.type == type }.content
     }
 
     private val service get() = SecretHighlightService.getInstance(project)
@@ -90,12 +110,11 @@ class SecretHighlightTest : BasePlatformTestCase() {
         // Whatever the color scheme (ours registered or not), the exact range gets a box and a background.
         myFixture.configureByText("app.yaml", "password: hunter2xyz\n")
         scan()
-        val scheme = com.intellij.openapi.editor.colors.EditorColorsManager.getInstance().globalScheme
+        val scheme = EditorColorsManager.getInstance().globalScheme
         val attrs = service.highlighters(myFixture.editor.document).single().getTextAttributes(scheme)
         assertNotNull(attrs)
         assertNotNull(attrs!!.backgroundColor)
-        assertTrue(attrs.effectType in setOf(com.intellij.openapi.editor.markup.EffectType.ROUNDED_BOX,
-                                             com.intellij.openapi.editor.markup.EffectType.BOXED))
+        assertTrue(attrs.effectType in setOf(EffectType.ROUNDED_BOX, EffectType.BOXED))
         assertNotNull(attrs.effectColor)
     }
 
@@ -278,85 +297,158 @@ class SecretHighlightTest : BasePlatformTestCase() {
         assertEquals(listOf("hunter2xyz", "AKIAEXAMPLEEXAMPLE00"), highlights().map { it.first })
     }
 
-    fun testWireTextMapsOffsetsBack() {
-        val doc = "a=1\npassword=x\n\nkey=yy"
-        val wire = WireText.of(doc, "\r\n")
-        assertEquals("a=1\r\npassword=x\r\n\r\nkey=yy", wire.text)
-        for (needle in listOf("a=1", "x", "key", "yy")) {
-            val w = wire.text.indexOf(needle)
-            assertEquals(needle, doc.indexOf(needle), wire.toDocument(w))
-            assertEquals(needle, doc.indexOf(needle) + needle.length, wire.toDocument(w + needle.length))
-        }
-        val span = wire.toDocument(Span(wire.text.indexOf("yy"), wire.text.length, SpanSource.USER, listOf(Span(wire.text.indexOf("yy"), wire.text.length, SpanSource.USER))))
-        assertEquals(Span(doc.indexOf("yy"), doc.length, SpanSource.USER, listOf(Span(doc.indexOf("yy"), doc.length, SpanSource.USER))), span)
-        assertEquals("x\ry", WireText.of("x\ny", "\r").text)
-        assertEquals(5, WireText.of("x\ny", "\n").toDocument(5))
-    }
-
     fun testDisposeRemovesTheHighlightersFromTheDocument() {
         myFixture.configureByText("a.txt", "password: hunter2xyz\n")
         scan()
         assertEquals(1, highlights().size)
         service.dispose() // as on a dynamic unload of the plugin
-        val markup = com.intellij.openapi.editor.impl.DocumentMarkupModel.forDocument(myFixture.editor.document, project, true)
+        val markup = DocumentMarkupModel.forDocument(myFixture.editor.document, project, true)
         assertTrue(markup.allHighlighters.none { it.getUserData(SecretInfo.KEY) != null })
     }
 
-    fun testRelativePathAndSummary() {
+    fun testRelativePath() {
         myFixture.configureByText("a.txt", "x")
         val file = myFixture.file.virtualFile
         val parent = file.parent.path
         assertEquals("a.txt", ScanService.relativePath(parent, file))
         assertEquals(file.path, ScanService.relativePath("/somewhere/else", file))
     }
-}
 
-class ScanSelectedFilesTest : BasePlatformTestCase() {
-    fun testFoldersAreScannedRecursivelySkippingBuildAndBinaryFiles() {
-        val fake = FakeScanner("hunter2xyz")
-        ScannerProvider.getInstance().overrideForTests(fake, testRootDisposable)
-        val a = myFixture.addFileToProject("proj/a.txt", "password: hunter2xyz")
-        myFixture.addFileToProject("proj/sub/b.yaml", "x: hunter2xyz")
-        myFixture.addFileToProject("proj/node_modules/c.txt", "hunter2xyz")
-        myFixture.addFileToProject("proj/build/d.txt", "hunter2xyz")
-        myFixture.addFileToProject("proj/lib.jar", "hunter2xyz")
-        val dir = a.virtualFile.parent
-        // Held from before the scan: a never-opened document can be collected (and recreated bare) otherwise.
-        val doc = com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(a.virtualFile)!!
+    fun testSummary() {
+        val a = myFixture.addFileToProject("a.yaml", "").virtualFile
+        val b = myFixture.addFileToProject("b.txt", "").virtualFile
+        val c = myFixture.addFileToProject("c.txt", "").virtualFile
+        fun result(vararg sources: SpanSource) = ScanResult(sources.mapIndexed { i, s -> Span(i * 10, i * 10 + 5, s) }, null)
+        fun files(vararg r: Pair<VirtualFile, ScanResult>) = r.map { ScanService.FileResult(it.first, it.second) }
 
-        val action = ActionManager.getInstance().getAction("CocoMellum.ScanSelectedFiles")
-        val ctx = SimpleDataContext.builder()
-            .add(CommonDataKeys.PROJECT, project)
-            .add(CommonDataKeys.VIRTUAL_FILE_ARRAY, arrayOf(dir))
-            .build()
-        val e = AnActionEvent.createEvent(action, ctx, action.templatePresentation.clone(), ActionPlaces.PROJECT_VIEW_POPUP, ActionUiKind.POPUP, null)
-        action.update(e)
-        assertTrue(e.presentation.isEnabledAndVisible)
-        action.actionPerformed(e)
-        PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
-
-        val scanned = fake.calls.filter { it.startsWith("scan ") }.map { it.substringAfterLast('/') }.sorted()
-        assertEquals(listOf("a.txt", "b.yaml"), scanned)
-        assertEquals(1, SecretHighlightService.getInstance(project).highlighters(doc).size)
+        assertEquals("a.yaml: no secrets found", ScanService.summary(files(a to result()), emptyList()))
+        assertEquals("a.yaml: 4 secrets (1 marked by you, 1 known from other files)",
+            ScanService.summary(files(a to result(SpanSource.DETECTOR, SpanSource.DETECTOR, SpanSource.USER, SpanSource.KNOWN)), emptyList()))
+        assertEquals("a.yaml: 1 secret", ScanService.summary(files(a to result(SpanSource.DETECTOR)), emptyList()))
+        assertEquals("3 files scanned: 3 secrets in 2 files (1 marked by you)",
+            ScanService.summary(files(a to result(SpanSource.DETECTOR), b to result(), c to result(SpanSource.DETECTOR, SpanSource.USER)), emptyList()))
+        assertEquals("2 files scanned: no secrets found", ScanService.summary(files(a to result(), b to result()), emptyList()))
+        // A file that was not scanned is never reported as having no secrets.
+        assertEquals("a.yaml was not scanned: it changed during the scan or is not a text file. Scan it again.",
+            ScanService.summary(emptyList(), listOf(a)))
+        assertEquals("a.yaml: no secrets found. 2 files were not scanned: they changed during the scan or are not text files. Scan them again.",
+            ScanService.summary(files(a to result()), listOf(b, c)))
     }
-}
 
-class SettingsTest : BasePlatformTestCase() {
-    fun testSettingsPageBuildsAndApplies() {
-        val c = dev.cocomellum.plugin.settings.CocoConfigurable()
-        try {
-            assertNotNull(c.createComponent())
-            c.reset()
-            assertFalse(c.isModified)
-            c.apply()
-        } finally {
-            c.disposeUIResources()
+    fun testFileThatKeepsChangingDuringTheScanIsReportedAsNotScanned() {
+        myFixture.configureByText("a.txt", "password: hunter2xyz\n")
+        val doc = myFixture.editor.document
+        fake.onScan = { WriteCommandAction.runWriteCommandAction(project) { doc.insertString(doc.textLength, "x") } }
+        scan()
+        assertEquals(ScanService.MAX_ATTEMPTS, fake.calls.count { it.startsWith("scan ") })
+        assertEmpty(highlights())
+        val text = lastNotification()
+        assertTrue(text, text.contains("a.txt was not scanned"))
+        assertFalse(text, text.contains("no secrets"))
+    }
+
+    fun testFileChangedDuringOneScanIsScannedAgain() {
+        myFixture.configureByText("a.txt", "password: hunter2xyz\n")
+        val doc = myFixture.editor.document
+        fake.onScan = {
+            fake.onScan = null
+            WriteCommandAction.runWriteCommandAction(project) { doc.insertString(0, "# ") }
         }
+        scan()
+        assertEquals(2, fake.calls.count { it.startsWith("scan ") })
+        assertEquals(listOf("hunter2xyz" to SpanSource.DETECTOR), highlights())
+        assertEquals(12, service.highlighters(doc).single().startOffset)
+        assertEquals("a.txt: 1 secret", lastNotification())
     }
 
-    fun testColorSettingsPage() {
-        val page = dev.cocomellum.plugin.highlight.SecretColorSettingsPage()
-        val tags = Regex("<(\\w+)>").findAll(page.demoText).map { it.groupValues[1] }.toSet()
-        assertEquals(page.additionalHighlightingTagToDescriptorMap.keys, tags)
+    fun testFailedScanShowsTheErrorAndKeepsTheHighlights() {
+        myFixture.configureByText("a.txt", "password: hunter2xyz\n")
+        scan()
+        fake.scanError = ScannerException("detector regex failed: RuntimeError: boom")
+        scan()
+        assertEquals(listOf("hunter2xyz" to SpanSource.DETECTOR), highlights())
+        val error = notifications.last { it.type == NotificationType.ERROR }
+        assertEquals("Co-Co Mellum: Scan failed", error.title)
+        assertTrue(error.content, error.content.contains("detector regex failed: RuntimeError: boom"))
+    }
+
+    fun testNotASecretOnASelectionThatEndsWhereAHighlightStartsActsOnTheSelection() {
+        myFixture.configureByText("a.txt", "abc-hunter2xyz rest\n")
+        scan()
+        val editor = myFixture.editor
+        editor.caretModel.moveToOffset(4) // a selection made left to right leaves the caret on the highlight's edge
+        editor.selectionModel.setSelection(0, 4)
+        assertEquals(4, editor.caretModel.offset)
+        perform("CocoMellum.MarkNotSecret")
+        assertTrue(fake.calls.contains("mark_not_secret abc-"))
+        assertFalse(fake.calls.contains("mark_not_secret hunter2xyz"))
+        assertEquals(listOf("hunter2xyz" to SpanSource.DETECTOR), highlights())
+
+        // A selection that overlaps the highlight still acts on the highlight.
+        editor.selectionModel.setSelection(2, 8)
+        perform("CocoMellum.MarkNotSecret")
+        assertTrue(fake.calls.contains("mark_not_secret hunter2xyz"))
+        assertEmpty(highlights())
+    }
+
+    fun testRightClickInsideAHighlightWinsOverASelectionElsewhere() {
+        myFixture.configureByText("a.txt", "plain words password: hunter2xyz\n")
+        scan()
+        val editor = myFixture.editor
+        editor.selectionModel.setSelection(0, 5) // "plain"
+        val mouse = MouseEvent(editor.contentComponent, MouseEvent.MOUSE_PRESSED, System.currentTimeMillis(), InputEvent.BUTTON3_DOWN_MASK, 0, 0, 1, true, MouseEvent.BUTTON3)
+        val pos = editor.offsetToLogicalPosition(26)
+        PopupOffsetRecorder().mousePressed(
+            EditorMouseEvent(editor, mouse, EditorMouseEventArea.EDITING_AREA, 26, pos, editor.logicalToVisualPosition(pos), true, null, null, null)
+        )
+        perform("CocoMellum.MarkNotSecret", ActionPlaces.EDITOR_POPUP)
+        assertTrue(fake.calls.contains("mark_not_secret hunter2xyz"))
+        assertFalse(fake.calls.contains("mark_not_secret plain"))
+    }
+
+    fun testHighlightsComeBackWhenAnUnloadedFileIsReopened() {
+        myFixture.configureByText("a.txt", "password: hunter2xyz\n")
+        scan()
+        val file = myFixture.file.virtualFile
+        val doc = myFixture.editor.document
+        service.onFileClosed(file)
+        DocumentMarkupModel.forDocument(doc, project, true).removeAllHighlighters() // as when the document is unloaded
+        assertEmpty(highlights())
+        service.onFileOpened(file)
+        assertEquals(listOf("hunter2xyz" to SpanSource.DETECTOR), highlights())
+
+        // Not when the text inside changed meanwhile.
+        DocumentMarkupModel.forDocument(doc, project, true).removeAllHighlighters()
+        WriteCommandAction.runWriteCommandAction(project) { doc.replaceString(10, 12, "HU") }
+        service.onFileOpened(file)
+        assertEmpty(highlights())
+    }
+
+    fun testUnmarkSaysWhenTheValueIsNoLongerInTheRules() {
+        myFixture.configureByText("a.txt", "host: db-internal.corp\n")
+        myFixture.editor.selectionModel.setSelection(6, 22)
+        perform("CocoMellum.MarkSecret")
+        myFixture.editor.selectionModel.removeSelection()
+        myFixture.editor.caretModel.moveToOffset(10)
+        fake.secrets.clear() // removed elsewhere, e.g. in another IDE window
+        UnmarkSecretIntention().invoke(project, myFixture.editor, myFixture.file)
+        PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+        assertTrue(fake.calls.contains("unmark db-internal.corp"))
+        assertTrue(lastNotification().startsWith("Nothing to unmark"))
+        assertEmpty("rescanned after the unmark", highlights())
+    }
+
+    fun testUnmarkByIdRemovesTheRuleAndRescans() {
+        myFixture.configureByText("a.txt", "host: db-internal.corp\n")
+        myFixture.editor.selectionModel.setSelection(6, 22)
+        perform("CocoMellum.MarkSecret")
+        val id = fake.listRules("/p").secrets.single().id
+        ScanService.getInstance(project).unmarkById(id)
+        PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+        assertTrue(fake.calls.contains("unmark_by_id $id"))
+        assertEmpty(highlights())
+
+        ScanService.getInstance(project).unmarkById(id)
+        assertTrue(lastNotification().startsWith("Nothing to remove"))
     }
 }

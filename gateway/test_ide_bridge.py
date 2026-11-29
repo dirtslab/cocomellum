@@ -1,6 +1,6 @@
 """Tests for gateway/ide_bridge.py, run as a subprocess the way the IntelliJ plugin runs it.
 
-    python3 -m unittest discover -s gateway -p 'test_ide_bridge.py' -v
+    cd gateway && python3 -m unittest test_ide_bridge -v
 """
 
 import json
@@ -17,8 +17,9 @@ sys.path.insert(0, str(HERE))
 
 import rules  # noqa: E402
 
-# Runs the real bridge with two extra test detectors in the registry: one that writes to stdout in every way
-# it can, one that raises.
+# Runs the real bridge with extra test detectors in the registry: one that writes to stdout in every way it can,
+# one that raises, one that flags the whole text, one that returns spans out of range or reversed, and one whose
+# span length is the length of the path it was given.
 LAUNCH = f"""
 import os, sys
 sys.path.insert(0, {str(ROOT / 'starter')!r}); sys.path.insert(0, {str(HERE)!r})
@@ -30,9 +31,23 @@ def noisy(repo, files):
     return detectors.regex(repo, files)
 def boom(repo, files):
     raise RuntimeError("kaboom in the detector")
-detectors.REGISTRY.update(noisy=noisy, boom=boom)
+def whole(repo, files):
+    return {{rel: [(0, len(text))] for rel, text in files.items()}}
+def wild(repo, files):
+    return {{rel: [(-3, 2), (6, 4), (2, 10 ** 9), (5, 5), (0, 4)] for rel in files}}
+def where(repo, files):
+    return {{rel: [(0, len(rel))] for rel in files}}
+detectors.REGISTRY.update(noisy=noisy, boom=boom, whole=whole, wild=wild, where=where)
 import ide_bridge
 sys.exit(ide_bridge.main())
+"""
+
+# A detector module that prints at import time, without a newline: it must not end up in the protocol stream.
+LOUD_DETECTORS = """
+print("detector: loaded 42 patterns", end="")
+def regex(repo, files):
+    return {rel: [] for rel in files}
+REGISTRY = {"regex": regex}
 """
 
 
@@ -41,8 +56,8 @@ def u16(s: str) -> int:
 
 
 class Bridge:
-    def __init__(self, env, launcher=True):
-        cmd = [sys.executable, "-c", LAUNCH] if launcher else [str(ROOT / "bin" / "cocomellum-bridge")]
+    def __init__(self, env, launcher=True, cmd=None):
+        cmd = cmd or ([sys.executable, "-c", LAUNCH] if launcher else [str(ROOT / "bin" / "cocomellum-bridge")])
         self.err = tempfile.TemporaryFile()  # a file, not a pipe: a full stderr pipe could block the bridge
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err, env=env)
         self.n = 0
@@ -111,9 +126,15 @@ class BridgeTestCase(unittest.TestCase):
 
     def texts(self, text, resp):
         """Span texts, cut in UTF-16 units like IntelliJ does."""
-        units = text.encode("utf-16-le", "surrogatepass")
-        return [(units[s["start"] * 2:s["end"] * 2].decode("utf-16-le", "surrogatepass"), s["source"])
-                for s in resp["spans"]]
+        return [(cut16(text, s), s["source"]) for s in resp["spans"]]
+
+    def parts(self, text, span):
+        return [(cut16(text, p), p["source"]) for p in span.get("parts", [])]
+
+
+def cut16(text: str, span: dict) -> str:
+    units = text.encode("utf-16-le", "surrogatepass")
+    return units[span["start"] * 2:span["end"] * 2].decode("utf-16-le", "surrogatepass")
 
 
 class TestProtocol(BridgeTestCase):
@@ -164,13 +185,28 @@ class TestProtocol(BridgeTestCase):
         self.assertEqual(len(self.scan(text, path=str(self.project / "src" / ".env"))["spans"]), 1)
         self.assertEqual(len(self.scan(text, path="/elsewhere/app.py")["spans"]), 0)
 
-    def test_crlf_spans_never_contain_line_breaks(self):
-        text = "password = hunter2xyz\r\ntoken = abcdefghijklmnopqrstu\r\n"
-        r = self.scan(text)
-        for value, _ in self.texts(text, r):
-            self.assertNotIn("\n", value)
-            self.assertNotIn("\r", value)
-        self.assertIn(("hunter2xyz", "detector"), self.texts(text, r))
+    def test_detector_printing_at_import_does_not_corrupt_protocol(self):
+        fake = self.tmp / "loud"
+        fake.mkdir()
+        (fake / "detectors.py").write_text(LOUD_DETECTORS)
+        launch = (f"import sys; sys.path.insert(0, {str(HERE)!r}); import ide_bridge; "
+                  f"sys.path.insert(0, {str(fake)!r}); sys.exit(ide_bridge.main())")
+        b = Bridge(self.env, cmd=[sys.executable, "-c", launch])
+        r = b.call("hello")
+        self.assertEqual((r["ok"], r["detectors"]), (True, ["regex"]))
+        code, err = b.close()
+        self.assertEqual(code, 0)
+        self.assertIn("detector: loaded 42 patterns", err)
+
+    def test_corrupt_rules_file_fails_the_scan(self):
+        path = rules.rules_path(self.project)
+        path.parent.mkdir(parents=True)
+        path.write_text("{not json")
+        r = self.b.call("scan", project=str(self.project), path="a.env", text='password = "hunter2xyz"\n')
+        self.assertFalse(r["ok"])
+        self.assertIn("unreadable", r["error"])
+        self.assertNotIn("spans", r)
+        self.assertTrue(self.b.call("hello")["ok"])
 
     def test_bad_lines_answer_ok_false_and_loop_continues(self):
         for line in [b"garbage", b"[1,2]", b"{\"id\":5", b"\"just a string\""]:
@@ -209,6 +245,12 @@ class TestRules(BridgeTestCase):
         self.assertTrue(self.b.call("mark_secret", project=str(self.project), value="db-internal.corp")["ok"])
         r = self.scan(text, path="notes.txt")
         self.assertEqual(self.texts(text, r), [("db-internal.corp", "user")] * 3)
+
+    def test_mark_not_secret_refuses_an_empty_value(self):
+        r = self.b.call("mark_not_secret", project=str(self.project), value="")
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["error"])
+        self.assertFalse(rules.rules_path(self.project).exists())
 
     def test_mark_secret_validation(self):
         for bad in ["", "abc", "two\nlines", "cr\rvalue", "<SECRET_4>"]:
@@ -281,6 +323,15 @@ class TestKnownValues(BridgeTestCase):
                                                ("line-one", "known"), ("line-two", "known"),
                                                ("marked-by-user", "user")])
 
+    def test_placeholder_text_in_the_shadow_map_is_not_a_known_value(self):
+        # The shadow map keeps literal "<SECRET_N>" text found in real files under a placeholder of its own.
+        tag = rules.project_tag(self.project)
+        maps = self.cache / "maps" / f"{tag}.json"
+        maps.parent.mkdir(parents=True)
+        maps.write_text(json.dumps({"<SECRET_1>": "<SECRET_2>", "<SECRET_2>": "real-known-value"}))
+        text = "doc: write <SECRET_2> here\nkey: real-known-value\n"
+        self.assertEqual(self.texts(text, self.scan(text)), [("real-known-value", "known")])
+
     def test_unreadable_known_files_are_ignored(self):
         tag = rules.project_tag(self.project)
         maps = self.cache / "maps" / f"{tag}.json"
@@ -315,10 +366,6 @@ class TestSourceMerge(BridgeTestCase):
         got = self.texts(text, self.scan(text))
         self.assertEqual(got, [("hunter2xyz-more", "detector"), ("hunter2xyz", "known")])
 
-
-    def parts(self, text, span):
-        return [(text[p["start"]:p["end"]], p["source"]) for p in span.get("parts", [])]
-
     def test_merged_span_lists_its_parts_and_both_overrides_work_on_them(self):
         p = str(self.project)
         text = 'password = "hunter2xyz@db.internal"\nalso @db.internal\n'
@@ -347,6 +394,14 @@ class TestSourceMerge(BridgeTestCase):
         self.assertEqual(self.texts(text, {"spans": spans}), [("abcd1234wxyz", "user")])
         self.assertEqual(self.parts(text, spans[0]), [("abcd1234", "user"), ("1234wxyz", "user")])
 
+    def test_parts_offsets_are_utf16_after_an_astral_character(self):
+        self.b.call("mark_secret", project=str(self.project), value="@db.internal")
+        prefix = '# 😀 𝔘\npassword = "'
+        text = prefix + 'hunter2xyz@db.internal"\n'
+        span = self.scan(text)["spans"][0]
+        self.assertEqual(span["start"], u16(prefix))
+        self.assertEqual(self.parts(text, span), [("hunter2xyz@db.internal", "detector"), ("@db.internal", "user")])
+
 
 class TestDetectorBehaviour(BridgeTestCase):
     detector = "noisy"
@@ -361,6 +416,36 @@ class TestDetectorBehaviour(BridgeTestCase):
         self.assertEqual(code, 0)
         self.assertIn("stray print from a detector", err)
         self.assertIn("stray fd write", err)
+
+
+class TestWholeTextDetector(BridgeTestCase):
+    detector = "whole"
+
+    def test_detector_span_over_crlf_lines_is_cut_per_line(self):
+        text = "password = hunter2xyz\r\ntoken = abc\r\n\r\nlast line"
+        self.assertEqual(self.texts(text, self.scan(text)),
+                         [("password = hunter2xyz", "detector"), ("token = abc", "detector"), ("last line", "detector")])
+
+    def test_cr_only_line_breaks_are_cut_too(self):
+        text = "first value\rsecond value"
+        self.assertEqual(self.texts(text, self.scan(text)), [("first value", "detector"), ("second value", "detector")])
+
+
+class TestWildDetector(BridgeTestCase):
+    detector = "wild"
+
+    def test_spans_out_of_range_reversed_or_empty_are_dropped(self):
+        self.assertEqual(self.texts("abcdefgh", self.scan("abcdefgh")), [("abcd", "detector")])
+
+
+class TestDetectorPath(BridgeTestCase):
+    detector = "where"  # the span length is the length of the path the detector got
+
+    def test_project_through_a_symlink_gives_the_path_relative_to_its_real_folder(self):
+        link = self.tmp / "link"
+        link.symlink_to(self.project)
+        r = self.b.call("scan", project=str(link), path=str(self.project / "src" / "app.env"), text="x" * 50)
+        self.assertEqual(r["spans"], [{"start": 0, "end": len("src/app.env"), "source": "detector"}])
 
 
 class TestDetectorErrors(BridgeTestCase):

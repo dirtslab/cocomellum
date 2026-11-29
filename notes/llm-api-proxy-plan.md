@@ -1,6 +1,13 @@
 # LLM API proxy mode (OpenAI-compatible endpoint with streaming)
 
-Plan for the README's second demo option, "Proxy the LLM API". Written 2026-11-28. Nothing here is built yet.
+> **Superseded by [`live-gateway/`](../live-gateway/)** (design in [`live-gateway.md`](live-gateway.md)). The BYOK
+> endpoint planned below (`gateway/llm_proxy.py`, `MPG_MODE`, `COPILOT_PROVIDER_*`) was not built. Instead,
+> Co-Co Mellum Live (`bin/gateway-live`) keeps Copilot's own models and puts a local HTTPS proxy in front of
+> Copilot's traffic to `*.githubcopilot.com`: it masks every request body, restores placeholders in streamed answers
+> (step E), never restores into shell or web tool calls (step G), and answers telemetry locally by default.
+> The rest of this file is kept as history; it is not the current design.
+
+Plan for the README's second demo option, "Proxy the LLM API". Written 2026-11-28; never built (see above).
 The existing Air integration (shadow copy, ACP restore, sync) is in
 [`air-integration-checklist.md`](air-integration-checklist.md) and stays as it is.
 
