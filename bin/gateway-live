@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# ACP entry point of Co-Co Mellum Live for JetBrains Air (~/.jetbrains/acp.json): Copilot on the real repo,
+# its model traffic masked by a local proxy (notes/live-gateway.md). stdout is the ACP stream: print nothing here.
+# Without --downstream, runs `copilot-acp --acp --stdio`, found via $COPILOT_ACP, PATH, then ~/.local/bin.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+args=("$@")
+if [[ " $* " != *" --downstream "* ]]; then
+  agent="${COPILOT_ACP:-$(command -v copilot-acp || echo "$HOME/.local/bin/copilot-acp")}"
+  args+=(--downstream "$agent" --acp --stdio)
+fi
+exec python3 "$ROOT/live-gateway/live_gateway.py" "${args[@]}"

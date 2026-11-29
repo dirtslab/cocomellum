@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# JSON-lines bridge for the Co-Co Mellum IntelliJ plugin (gateway/ide_bridge.py). stdout is the protocol
+# stream: print nothing here. Python: $COCOMELLUM_PYTHON, else python3.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+exec "${COCOMELLUM_PYTHON:-python3}" "$ROOT/gateway/ide_bridge.py" "$@"

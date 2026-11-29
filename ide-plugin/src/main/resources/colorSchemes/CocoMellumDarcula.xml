@@ -1,0 +1,19 @@
+<?xml version='1.0'?>
+<list>
+  <option name="COCOMELLUM_SECRET">
+    <value>
+      <option name="BACKGROUND" value="582D2D" />
+      <option name="EFFECT_COLOR" value="D25252" />
+      <option name="EFFECT_TYPE" value="ROUNDED_BOX" />
+      <option name="ERROR_STRIPE_COLOR" value="D25252" />
+    </value>
+  </option>
+  <option name="COCOMELLUM_USER_SECRET">
+    <value>
+      <option name="BACKGROUND" value="3E3560" />
+      <option name="EFFECT_COLOR" value="9C84E0" />
+      <option name="EFFECT_TYPE" value="ROUNDED_BOX" />
+      <option name="ERROR_STRIPE_COLOR" value="9C84E0" />
+    </value>
+  </option>
+</list>

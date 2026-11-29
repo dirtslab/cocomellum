@@ -1,0 +1,7 @@
+{
+  "agent_servers": {
+    "Co-Co Mellum": {
+      "command": "/path/to/cocomellum/bin/gateway-acp"
+    }
+  }
+}
