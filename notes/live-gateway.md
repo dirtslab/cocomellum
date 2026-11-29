@@ -19,8 +19,12 @@ JetBrains Air ──ACP/stdio──▶ gateway-live ──ACP/stdio──▶ Cop
   place (read-only, cached per file by mtime/size) to learn the secret values up front. Every request is also
   run through the detector on the fly, so prompt text, shell output, `env`, files outside the repo and MCP
   results are covered too.
-- **Mellum2 is not used** for now (`MPG_DETECTOR=mellum` is refused). Later Mellum2 can sit in the masking
-  step as an intermediary that decides which candidates go out.
+- **Mellum2 decides at scan time only** (since 2026-11-29, default `MPG_DETECTOR=pre_mellum`, see
+  `gateway/detector_registry.py`). The repo scan runs the full detector once over all changed files and records
+  Mellum2's answers in the project's verdict file (`gateway/verdicts.py`, shared with the shadow gateway and the
+  IDE); requests run step 1 (no network): MASK, and ASK unless the verdict file says SAFE. A value learned into
+  the vault before it had a verdict stays masked (vault values are never forgotten; the IDE shows it as "known").
+  The starter's `mellum` (one Mellum2 call per request) is still refused.
 
 ## Wire facts (captured 2026-11-28, Copilot CLI 1.0.117, spike in a scratch dir)
 
@@ -108,9 +112,10 @@ The sections below describe the code as of 2026-11-29 (updated after the audit f
 - Placeholder format `<SECRET_N>` (same as the shadow gateway and the scorer).
 - `mask_text(text, json_escape=False, detect=True) -> (masked, placeholders_used)`. Spans to replace, merged
   (overlaps → union; `detect=False` for Copilot's system prompt skips 1):
-  1. detector spans: `detectors.REGISTRY[MPG_DETECTOR](None, {"prompt.txt": text})["prompt.txt"]`
-     (default `regex`; `mellum` refused at startup for now). Cached per text hash (the 39 KB instructions and
-     49 KB tools repeat in every request), bounded LRU.
+  1. detector spans: `detector_registry.for_text(MPG_DETECTOR, project)(None, {"prompt.txt": text})["prompt.txt"]`
+     (default `pre_mellum`, which means step 1 plus the verdict file here; `mellum` refused at startup). Cached per
+     text hash and verdict-file generation (the 39 KB instructions and 49 KB tools repeat in every request; a new
+     verdict from the IDE applies to the next request), bounded LRU.
   2. every occurrence of a **known** vault value (one compiled alternation, longest first, rebuilt when the vault
      grows; values shorter than 4 characters are not matched this way). Always recomputed, never cached, so a value
      learned later is masked in old strings too.

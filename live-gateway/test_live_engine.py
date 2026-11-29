@@ -22,7 +22,8 @@ from unittest import mock
 # Before any gateway import: shadow.py reads MPG_CACHE at import time. Never touch the real ~/.cache/mpg.
 _CACHE = tempfile.mkdtemp(prefix="mpg-live-engine-")
 os.environ["MPG_CACHE"] = _CACHE
-os.environ.pop("MPG_DETECTOR", None)
+os.environ["MPG_DETECTOR"] = "regex"  # deterministic and offline, whatever the default detector is
+os.environ.pop("MELLUM_KEY", None)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(1, str(Path(__file__).resolve().parent.parent / "gateway"))  # shared ACP/sandbox/shadow modules
 
@@ -204,8 +205,11 @@ class VaultTest(TempDirCase):
         try:
             with self.assertRaises(ValueError):
                 Vault(self.tmp / "v.json")
-        finally:
             del os.environ["MPG_DETECTOR"]
+            v = Vault(self.tmp / "v.json")
+            self.assertEqual(v.detector, "pre_mellum")  # the default
+        finally:
+            os.environ["MPG_DETECTOR"] = "regex"
         self.assertEqual(Vault(self.tmp / "v.json").detector, "regex")
 
     def test_parallel_masking_one_value_one_placeholder(self):

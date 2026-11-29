@@ -15,7 +15,7 @@ import time or while scanning, say) goes to stderr.
     {"id":6,"op":"list_rules","project":P}         → hints and ids only, never raw values
     any failure → {"id":<id or null>,"ok":false,"error":"..."}; the loop goes on. EOF → exit 0.
 
-Sources: "user" = a value the user marked as secret, "detector" = the detector (MPG_DETECTOR, default regex)
+Sources: "user" = a value the user marked as secret, "detector" = the detector (MPG_DETECTOR, default pre_mellum)
 found it, "known" = a value the gateways already masked for this project (shadow map or live vault), found
 again here (a value that is itself placeholder text, like "<SECRET_3>", is not a secret: skipped). Overlapping
 or touching spans are merged (the gateways mask their union with one placeholder); the merged span takes the
@@ -23,8 +23,10 @@ strongest source (user > detector > known). A merged span made of several pieces
 them as "parts" ({"start","end","source"}, same offsets): the values the rules know. Not a Secret or Unmark on a
 merged highlight acts on its parts, since the union text itself matches no rule and no detector span.
 
-Env: MPG_DETECTOR, MPG_CACHE, and for the mellum detector only its own settings (MELLUM_KEY, never echoed;
-MELLUM_URL, MELLUM_MODEL, MELLUM_THREADS, MELLUM_RETRIES, GATEWAY_BUDGET_S).
+Env: MPG_DETECTOR (any name in gateway/detector_registry.py), MPG_CACHE, and for the Mellum2 detectors (pre_mellum,
+mellum) their own settings (MELLUM_KEY, never echoed; MELLUM_URL, MELLUM_MODEL, MELLUM_THREADS, MELLUM_RETRIES,
+GATEWAY_BUDGET_S, MELLUM_CACHE). pre_mellum without MELLUM_KEY asks nothing and masks everything it is unsure of.
+A scan is of one file, so pre_mellum sees only that file (the gateways see the whole repo: docs, propagation).
 """
 
 from __future__ import annotations
@@ -147,7 +149,7 @@ def known_values(project: str) -> set[str]:
 # --- ops -----------------------------------------------------------------------------------------------
 
 def _detector_name() -> str:
-    return os.environ.get("MPG_DETECTOR") or "regex"
+    return os.environ.get("MPG_DETECTOR") or detectors.DEFAULT
 
 
 def _project(req) -> str:
@@ -268,7 +270,7 @@ def main() -> int:
     os.dup2(2, 1)
     out = io.TextIOWrapper(os.fdopen(proto_fd, "wb"), encoding="utf-8", newline="\n")
     sys.stdout = sys.stderr
-    import detectors  # noqa: E402  only now: a print at import time must not reach the protocol stream
+    import detector_registry as detectors  # noqa: E402  only now: a print at import time must not reach the protocol stream
     stdin = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="surrogateescape", newline="\n")
     while True:
         line = stdin.readline()

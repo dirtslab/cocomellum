@@ -54,7 +54,7 @@ Requirements: `bwrap` (bubblewrap) and a GitHub login for Copilot, either `gh au
 `COPILOT_GITHUB_TOKEN` in the `env` of your local `~/.jetbrains/acp.json`. The sandboxed Copilot does not use
 Copilot's own keyring login.
 
-Env vars: `MPG_CACHE` (default `~/.cache/mpg`), `MPG_DETECTOR` (a `starter/detectors.py` key, default `regex`),
+Env vars: `MPG_CACHE` (default `~/.cache/mpg`), `MPG_DETECTOR` (a `gateway/detector_registry.py` key, default `pre_mellum`),
 `MPG_PERMIT_ALLOW_ALL=1` (lift the allow-all block), `MPG_LOGS` (log dir), `MPG_ACP_LOG` (log path),
 `MPG_SANDBOX=0` (no sandbox; the agent then starts in `$MPG_CACHE/shadow`, not in the gateway's cwd),
 `MPG_SANDBOX_RO`/`MPG_SANDBOX_RW` (extra paths for the sandbox), `COPILOT_GITHUB_TOKEN`.
@@ -151,6 +151,12 @@ One turn ("change the createError error text") produced: `initialize`, `session/
       `/permissions` commands get an error, and those commands are removed from Air's command list.
       `MPG_PERMIT_ALLOW_ALL=1` lifts it.
 - [x] Detector: `starter/detectors.py` `regex` by default (no Mellum yet).
+- [x] 2026-11-29: the teammate's detectors via `gateway/detector_registry.py`, default `pre_mellum`. `build()` runs
+      it on the whole repo (Mellum2 decides step 1's ASK candidates within `GATEWAY_BUDGET_S`, default 45 s here,
+      since the build blocks `session/new`; answers cached in `$MPG_CACHE/mellum-answers`). Prompts get step 1
+      plus the verdict file (no Mellum2 call per prompt). Verdicts are shared with the live gateway and the IDE
+      through `$MPG_CACHE/verdicts/<project tag>.json` (`gateway/verdicts.py`). Put `MELLUM_KEY` in the acp.json entry's
+      `env`; without it every ASK is masked. The agent never sees it (`MELLUM_*`, `GATEWAY_*` are scrubbed).
 - [x] Failing to build the shadow (missing `cwd`, `cwd` containing the cache) returns an error to Air; the real
       `cwd` is never forwarded as a fallback, and the failed folder is not kept for path rewriting.
 - [x] Fail closed in the transport: with the privacy rules on, a line that isn't a JSON object is dropped, and a

@@ -36,7 +36,8 @@ from unittest import mock
 # Before any gateway import: shadow.py reads MPG_CACHE at import time. Never touch the real ~/.cache/mpg.
 _TMP = tempfile.TemporaryDirectory(prefix="mpg-live-e2e-")
 os.environ["MPG_CACHE"] = str(Path(_TMP.name) / "cache")
-os.environ.pop("MPG_DETECTOR", None)
+os.environ["MPG_DETECTOR"] = "regex"  # deterministic and offline, whatever the default detector is
+os.environ.pop("MELLUM_KEY", None)
 os.environ.pop("MPG_LIVE_LOG_BODIES", None)
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent

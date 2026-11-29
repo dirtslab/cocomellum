@@ -105,7 +105,8 @@ class BridgeTestCase(unittest.TestCase):
         self.project = self.tmp / "proj"
         self.project.mkdir()
         self.env = {**os.environ, "MPG_CACHE": str(self.cache), "MPG_DETECTOR": self.detector}
-        self.env.pop("MELLUM_KEY", None)
+        for v in ("MELLUM_KEY", "MELLUM_CACHE", "GATEWAY_BUDGET_S"):  # offline, and pre_mellum's own defaults
+            self.env.pop(v, None)
         self._old_cache = os.environ.get("MPG_CACHE")
         os.environ["MPG_CACHE"] = str(self.cache)  # this process computes expected rules paths with it
         self.b = Bridge(self.env)
@@ -137,6 +138,29 @@ def cut16(text: str, span: dict) -> str:
     return units[span["start"] * 2:span["end"] * 2].decode("utf-16-le", "surrogatepass")
 
 
+class TestPreMellum(BridgeTestCase):
+    """The team's default detector. No MELLUM_KEY here: it asks nothing and highlights everything step 1 is
+    unsure of. It prints a summary line per call, which must go to stderr, not into the protocol."""
+    detector = "pre_mellum"
+
+    def test_scan(self):
+        text = "db:\n  host: db7.intra.acme-corp.net\n  password: hunter2xyz\n"
+        r = self.scan(text, path="config/app.yaml")
+        self.assertEqual(sorted(t for t, _ in self.texts(text, r)), ["db7.intra.acme-corp.net", "hunter2xyz"])
+        self.assertEqual(self.b.call("hello")["detector"], "pre_mellum")
+        code, err = self.b.close()
+        self.assertEqual(code, 0)
+        self.assertIn("pre_mellum {", err)
+        self.assertTrue((self.cache / "mellum-answers").is_dir())  # interactive default: MELLUM_CACHE
+
+    def test_gateway_verdict_shows_in_the_ide(self):
+        import verdicts  # a gateway recorded these (same MPG_CACHE, another process)
+        verdicts.Verdicts(self.project).record({"db7.intra.acme-corp.net": False}, "mellum")
+        text = "db:\n  host: db7.intra.acme-corp.net\n  password: hunter2xyz\n"
+        r = self.scan(text, path="config/app.yaml")
+        self.assertEqual([t for t, _ in self.texts(text, r)], ["hunter2xyz"])
+
+
 class TestProtocol(BridgeTestCase):
     def test_hello(self):
         r = self.b.call("hello")
@@ -148,7 +172,7 @@ class TestProtocol(BridgeTestCase):
         b = Bridge({**self.env, "MPG_DETECTOR": ""}, launcher=False)
         r = b.call("hello")
         self.assertTrue(r["ok"])
-        self.assertEqual(r["detector"], "regex")
+        self.assertEqual(r["detector"], "pre_mellum")  # the default: detector_registry.DEFAULT
         self.assertEqual(b.close()[0], 0)
 
     def test_scan_finds_password(self):
@@ -193,7 +217,8 @@ class TestProtocol(BridgeTestCase):
                   f"sys.path.insert(0, {str(fake)!r}); sys.exit(ide_bridge.main())")
         b = Bridge(self.env, cmd=[sys.executable, "-c", launch])
         r = b.call("hello")
-        self.assertEqual((r["ok"], r["detectors"]), (True, ["regex"]))
+        # the fake detectors module, plus the team detectors detector_registry adds to its REGISTRY
+        self.assertEqual((r["ok"], r["detectors"]), (True, ["pre", "pre_mellum", "pre_strict", "regex"]))
         code, err = b.close()
         self.assertEqual(code, 0)
         self.assertIn("detector: loaded 42 patterns", err)

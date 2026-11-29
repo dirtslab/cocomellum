@@ -42,7 +42,7 @@ intellijPlatform {
 
 // BridgeProcessTest runs the real ../gateway/ide_bridge.py: a change to the Python side must rerun the tests.
 tasks.test {
-    inputs.files(fileTree("../gateway") { include("*.py") }, file("../starter/detectors.py"))
+    inputs.files(fileTree("../gateway") { include("**/*.py") }, file("../starter/detectors.py"))
         .withPropertyName("gatewayPython").withPathSensitivity(PathSensitivity.RELATIVE)
     // A fake key in the test JVM's environment, as an IDE started from a shell that sourced .env has a real one:
     // BridgeProcessStubTest checks that a key the bridge inherits is scrubbed. It also hides a real key from the tests.

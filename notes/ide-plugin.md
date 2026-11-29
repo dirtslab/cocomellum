@@ -245,6 +245,15 @@ Done 2026-11-29. Usage, settings, architecture and code map: [`ide-plugin/README
       allowlisted one.
 - [x] Update this checklist and `live-gateway.md` / `air-integration-checklist.md` with the rules hook
       (section "User rules from the IDE plugin" in both). User docs: `ide-plugin/README.md`.
+- [x] 2026-11-29: the teammate's detectors. The bridge loads `gateway/detector_registry.py` (starter + `pre`,
+      `pre_strict`, `pre_mellum`); plugin default detector `pre_mellum` (Mellum key field now applies to it). A scan
+      is one file, so `pre_mellum` here lacks the repo-wide context (docs, propagation) the gateways have.
+      Mellum2 answers are cached in `$MPG_CACHE/mellum-answers`, so rescanning an unchanged file is free.
+      `test_ide_bridge.TestPreMellum` runs it through the real bridge (no key).
+- [x] 2026-11-29: shared verdict file `$MPG_CACHE/verdicts/<project tag>.json` (`gateway/verdicts.py`). An IDE scan
+      reads it before asking Mellum2 and records its answers; the gateways do the same, so a highlight matches what
+      Copilot sees. First verdict wins, docs verdicts outrank Mellum2's, no answer is never recorded. Delete the
+      file to have everything asked again.
 
 ### Stretch
 - [ ] *Ask Mellum2 about this span* (one candidate, cheap) showing its verdict in the tooltip. This is

@@ -36,6 +36,9 @@ class ShadowRulesTest(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {"MPG_CACHE": str(shadow.CACHE)})
         patcher.start()
         self.addCleanup(patcher.stop)
+        detector = mock.patch.object(shadow, "DETECTOR", "regex")  # these tests know what regex finds
+        detector.start()
+        self.addCleanup(detector.stop)
         ShadowRulesTest.counter += 1
         self.repo = Path(_TMP.name) / f"repo{ShadowRulesTest.counter}"
         (self.repo / "config").mkdir(parents=True)

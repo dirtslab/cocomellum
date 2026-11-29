@@ -154,7 +154,8 @@ thread:
 for each file in the repo (skips .git, node_modules, venvs, caches, symlinks, binaries, files > 5 MB,
                           and the gateway's own cache dir if the project contains it):
     unchanged since last scan (mtime + size)?  → reuse the cached result
-    else                                         → run the detector (MPG_DETECTOR, default regex)
+    else                                         → run the detector (MPG_DETECTOR, default pre_mellum:
+                                                   one call for all changed files, Mellum2 decides)
 every value found → this project's vault ("Kx9vQ2mLw7RtZp4s" → <SECRET_1>)
 ```
 
@@ -400,7 +401,9 @@ The design notes and the captured Copilot wire format are in [`../notes/live-gat
 ## Using it
 
 **Requirements:** Linux with `bwrap` (bubblewrap), `openssl` and `libzstd` (or the `zstd` CLI), Python 3 (tested on 3.13),
-and Copilot CLI logged in through `gh auth login` or `COPILOT_GITHUB_TOKEN`. Mellum2 is not used.
+and Copilot CLI logged in through `gh auth login` or `COPILOT_GITHUB_TOKEN`. For Mellum2, `MELLUM_KEY` in the
+acp.json entry's `env` (the repo scan asks it; requests never wait for it). Without it, everything the rules are
+unsure of is masked.
 
 **Register in Air**, then restart the IDE and pick **Co-Co Mellum Live** in the agent selector:
 
@@ -454,7 +457,8 @@ MPG_DETECTOR=regex python3 -m unittest discover -s live-gateway -p 'test_*.py' -
 
 | Variable | Default | Effect |
 |---|---|---|
-| `MPG_DETECTOR` | `regex` | detector from `starter/detectors.py`; `mellum` is refused for now |
+| `MPG_DETECTOR` | `pre_mellum` | detector from `gateway/detector_registry.py`. The repo scan runs it in full; requests run its free-text form (step 1 plus the project's verdict file for `pre_mellum`, never a Mellum2 call). Verdicts are shared with the shadow gateway and the IDE (`$MPG_CACHE/verdicts/`). The starter's `mellum` is refused |
+| `MELLUM_KEY`, `GATEWAY_BUDGET_S`, `MELLUM_CACHE` | (none), `45`, `$MPG_CACHE/mellum-answers` | `pre_mellum` only: the key, the Mellum2 time per scan, the answer cache |
 | `MPG_SANDBOX` | `1` | `0` runs Copilot unsandboxed (e.g. macOS), with a warning |
 | `MPG_SANDBOX_RW`, `MPG_SANDBOX_RO` | (none) | extra paths for the sandbox, `:`-separated |
 | `MPG_LIVE_TELEMETRY` | `block` | `mask` forwards telemetry masked |

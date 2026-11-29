@@ -303,7 +303,7 @@ class BridgeProcess(private val configProvider: () -> BridgeConfig) : SecretScan
             .withParentEnvironmentType(GeneralCommandLine.ParentEnvironmentType.CONSOLE)
         val env = cmd.environment
         env["PYTHONIOENCODING"] = "utf-8"
-        env["MPG_DETECTOR"] = config.detector.ifBlank { "regex" }
+        env["MPG_DETECTOR"] = config.detector.ifBlank { "pre_mellum" } // CocoSettings.DEFAULT_DETECTOR
         if (!config.mpgCache.isNullOrBlank()) env["MPG_CACHE"] = config.mpgCache
         if (!config.mellumKey.isNullOrEmpty()) env["MELLUM_KEY"] = config.mellumKey
         // The key the child really gets: the settings one, else one inherited from the IDE's environment.

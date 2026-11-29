@@ -31,7 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "starter"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(1, str(Path(__file__).resolve().parent.parent / "gateway"))  # shared ACP/sandbox/shadow modules
-import detectors  # noqa: E402
+import detector_registry as detectors  # noqa: E402  starter + preprocessing/semantic detectors
 from rules import Rules, cache_dir, merge, project_tag, sha, write_private  # noqa: E402  (user marks, file I/O)
 from shadow import MAX_BYTES, SKIP_DIRS  # noqa: E402
 
@@ -168,14 +168,15 @@ MASK_ONLY_TOKEN = "<GATEWAY_SECRET>"
 
 class Vault:
     def __init__(self, path: Path | None = None, detector: str | None = None, rules: Rules | None = None):
-        detector = detector or os.environ.get("MPG_DETECTOR") or "regex"
+        detector = detector or os.environ.get("MPG_DETECTOR") or detectors.DEFAULT
         if detector == "mellum":
-            # Mellum2 comes later as an intermediary in the masking step, not as a per-request detector.
-            raise ValueError("MPG_DETECTOR=mellum is not supported by the live gateway (yet)")
-        if detector not in detectors.REGISTRY:
-            raise ValueError(f"unknown detector {detector!r} (choose from {', '.join(sorted(detectors.REGISTRY))})")
+            # The starter's mellum asks Mellum2 per call, i.e. on every model request: use pre_mellum.
+            raise ValueError("MPG_DETECTOR=mellum is not supported by the live gateway (use pre_mellum)")
+        detectors.check(detector)
         self.detector = detector
-        self._detect = detectors.REGISTRY[detector]
+        # Requests get the free-text detector (pre_mellum: step 1 plus the project's verdict file, no Mellum2
+        # call per request); the repo scan gets the full one, which asks Mellum2 and records into that file.
+        self._detect = detectors.for_text(detector, rules.project if rules is not None else None)
         self.path = Path(path) if path else cache_dir() / "live" / "vault.json"
         self._lock = threading.RLock()
         self._map: dict[str, str] = {}   # placeholder -> value
@@ -319,6 +320,9 @@ class Vault:
         """Detector spans, cached per text: the ~39 KB instructions and ~49 KB tool list repeat in every
         request. Only the detector result is cached; known values are matched fresh every time."""
         key = hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
+        store = getattr(self._detect, "verdicts", None)  # None: no project, or a detector swapped in by a test
+        if store is not None:  # a new verdict (an IDE scan, the other gateway) applies to the next request
+            key = f"{store.refresh()}:{key}"
         with self._lock:
             hit = self._spans_cache.get(key)
             if hit is not None:
@@ -591,6 +595,8 @@ class Vault:
         if not real.is_dir():
             raise FileNotFoundError(f"workspace {root} does not exist")
         cache_path = self._scan_cache_path(real)
+        if getattr(self._detect, "verdicts", None) is None and detectors.repo_level(self.detector):
+            self._detect = detectors.for_text(self.detector, real)  # a vault opened without its project's rules
         self._sync_rules()  # user secrets join the vault; the allowlist filters the findings below
         allow_fp = self._allow_fingerprint()
         try:
@@ -640,13 +646,15 @@ class Vault:
 
         new_values = 0
         batch: dict[str, str] = {}
+        # pre_mellum reads the repo as one (docs, propagation) with one Mellum2 budget: one call for all files.
+        batch_max = float("inf") if detectors.repo_level(self.detector) else 200
         stats_of: dict[str, os.stat_result] = {}
 
         def run_batch():
             nonlocal new_values
             if not batch:
                 return
-            spans = self._detect(real, batch)
+            spans = detectors.REGISTRY[self.detector](real, batch)
             with self._lock:
                 before = len(self._map)
                 for rel, text in batch.items():
@@ -676,7 +684,7 @@ class Vault:
             # "replace" like Node does when Copilot reads a non-UTF-8 file: the value then matches the wire.
             batch[rel] = data.decode("utf-8", errors="replace")
             stats_of[rel] = st
-            if len(batch) >= 200:
+            if len(batch) >= batch_max:
                 run_batch()
         run_batch()
         if new_values:

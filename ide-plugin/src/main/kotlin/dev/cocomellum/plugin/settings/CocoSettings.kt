@@ -59,14 +59,15 @@ class CocoSettings : SimplePersistentStateComponent<CocoSettings.SettingsState>(
 
     companion object {
         const val DEFAULT_PYTHON = "python3"
-        const val DEFAULT_DETECTOR = "regex"
+        /** The team detector (gateway/detector_registry.py DEFAULT): step 1 rules, then Mellum2 on what they are unsure of. */
+        const val DEFAULT_DETECTOR = "pre_mellum"
         const val DEFAULT_SCAN_TIMEOUT_S = 300
 
         fun getInstance(): CocoSettings = service()
     }
 }
 
-/** The Mellum key for the `mellum` detector, kept in the IDE's password safe, never in settings XML. */
+/** The Mellum key for the Mellum2 detectors (`pre_mellum`, `mellum`), kept in the IDE's password safe, never in settings XML. */
 object MellumKey {
     private val attributes get() = CredentialAttributes(generateServiceName("Co-Co Mellum", "MELLUM_KEY"))
 

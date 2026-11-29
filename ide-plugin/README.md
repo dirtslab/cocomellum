@@ -175,9 +175,16 @@ $ printf '%s\n' '{"id":1,"op":"hello"}' \
 {"id":2,"ok":true,"spans":[{"start":10,"end":20,"source":"detector"}],"rules_path":"/tmp/tmp.…/rules/demo-….json"}
 ```
 
-Environment of the bridge: `MPG_DETECTOR` (default `regex`), `MPG_CACHE` (default `~/.cache/mpg`), and the
-`mellum` detector's own variables, which only it reads: `MELLUM_KEY`, `MELLUM_URL`, `MELLUM_MODEL`,
-`MELLUM_THREADS`, `MELLUM_RETRIES` and `GATEWAY_BUDGET_S`. The plugin sets `MPG_DETECTOR` from the settings,
+Environment of the bridge: `MPG_DETECTOR` (default `pre_mellum`, any name in `gateway/detector_registry.py`),
+`MPG_CACHE` (default `~/.cache/mpg`), and the Mellum2 detectors' own variables, which only they read:
+`MELLUM_KEY`, `MELLUM_URL`, `MELLUM_MODEL`, `MELLUM_THREADS`, `MELLUM_RETRIES`, `GATEWAY_BUDGET_S` (default 45 for
+`pre_mellum` here) and `MELLUM_CACHE` (default `$MPG_CACHE/mellum-answers`, so rescanning an unchanged file costs
+no tokens). Verdicts are shared per project with both gateways through `$MPG_CACHE/verdicts/<project tag>.json`
+(`gateway/verdicts.py`, value hashes only): an IDE scan uses a value's recorded verdict instead of asking Mellum2,
+and records the answers it gets, so a highlight matches what Copilot sees. The first verdict for a value wins,
+except that a verdict from the repo's docs (recorded by a gateway, which sees the whole repo) outranks Mellum2's.
+A value with no answer (no key, timeout) is highlighted and not recorded. Delete the file to have every value
+asked again. Values a gateway already masked show as `known`. The plugin sets `MPG_DETECTOR` from the settings,
 and `MPG_CACHE` and `MELLUM_KEY` when the settings give them. Everything else, and those two when their setting
 is empty, comes from the IDE's environment.
 
@@ -267,9 +274,9 @@ the checkout, or `$COCOMELLUM_HOME` points to it, there's nothing to configure. 
 |---|---|---|
 | Python | `python3` | the interpreter that runs the bridge |
 | Co-Co Mellum checkout | empty: `$COCOMELLUM_HOME`, else the first folder at or above an open project that contains `gateway/ide_bridge.py`. The page shows which one it found | the location of `gateway/ide_bridge.py` |
-| Detector | `regex` | `MPG_DETECTOR`: `regex`, `entropy`, `noop`, `mellum`, or your team's detector. Use the same one as your gateway, or the highlights won't match what it masks |
+| Detector | `pre_mellum` | `MPG_DETECTOR`: `pre_mellum` (the team's rules, then Mellum2 on what they are unsure of), `pre`, `pre_strict`, `regex`, `entropy`, `noop`, `mellum`. Use the same one as your gateway, or the highlights won't match what it masks |
 | MPG_CACHE | empty: the IDE's `$MPG_CACHE`, else `~/.cache/mpg` | `MPG_CACHE`. Must be the same as the gateways', or they won't see your marks |
-| Mellum key | empty | `MELLUM_KEY`, read only by the `mellum` detector |
+| Mellum key | empty | `MELLUM_KEY`, read only by `pre_mellum` and `mellum`. Without it `pre_mellum` asks nothing and highlights everything its rules are unsure of |
 | Scan timeout (s) | 300 | how long a `scan` may take before the bridge is restarted |
 
 The settings are stored in `cocomellum.xml` and hold no secret. The Mellum key is kept in the IDE's password safe
@@ -309,7 +316,7 @@ Every Python test uses a temporary `MPG_CACHE`; nothing is written to `~/.cache/
   *Mark as Secret* finding a hostname at every occurrence, `list_rules` returning hints only, unmark by value and
   by id, UTF-16 offsets after an emoji and after lone surrogates, merged spans with their `parts`, `known` values
   from a shadow map, a refused multi-line value, and restart. It is skipped (JUnit `Assume`) when the bridge file
-  is missing. Gradle tracks `../gateway/*.py` and `../starter/detectors.py` as test inputs, so a Python change
+  is missing. Gradle tracks `../gateway/**/*.py` and `../starter/detectors.py` as test inputs, so a Python change
   reruns it.
 - `BridgeProcessStubTest` runs small Python stand-ins for the bridge: a mark queued behind a slow scan must not
   time out, a cancelled request must stop the bridge and the next request must get a fresh one, a wrong protocol

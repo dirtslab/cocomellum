@@ -46,7 +46,7 @@ class CocoConfigurable : BoundConfigurable("Co-Co Mellum") {
                 row("Detector:") {
                     textField()
                         .bindText({ settings.detector ?: "" }, { settings.detector = it.trim() })
-                        .comment("MPG_DETECTOR for the bridge: regex, entropy, noop, mellum, or your team's detector. Use the same as the gateway.")
+                        .comment("MPG_DETECTOR for the bridge: pre_mellum (default: rules, then Mellum2), pre, pre_strict, regex, entropy, noop, mellum. Use the same as the gateway.")
                 }
                 row("MPG_CACHE:") {
                     textFieldWithBrowseButton(FileChooserDescriptorFactory.singleDir().withTitle("MPG_CACHE"))
@@ -56,7 +56,7 @@ class CocoConfigurable : BoundConfigurable("Co-Co Mellum") {
                 }
                 row("Mellum key:") {
                     keyField = passwordField()
-                        .comment("Only for the mellum detector. Stored in the IDE password safe and passed to the bridge as MELLUM_KEY.")
+                        .comment("For pre_mellum and mellum. Without it pre_mellum asks nothing and highlights everything its rules are unsure of. Stored in the IDE password safe and passed to the bridge as MELLUM_KEY.")
                         .align(AlignX.FILL)
                         .component
                     keyField.isEnabled = false

@@ -27,12 +27,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "starter"))
 sys.path.insert(1, str(Path(__file__).resolve().parent))
-import detectors  # noqa: E402
+import detector_registry as detectors  # noqa: E402  starter + preprocessing/semantic detectors
 from rules import (MIN_SECRET_LEN, Rules, cache_dir, merge, occurrences, private_dir,  # noqa: E402
                    project_tag, sha, split_lines)  # the user's marks; no rules file = no-op
 
 CACHE = cache_dir()
-DETECTOR = os.environ.get("MPG_DETECTOR", "regex")  # any key of starter/detectors.REGISTRY
+DETECTOR = os.environ.get("MPG_DETECTOR") or detectors.DEFAULT  # any key of detector_registry.REGISTRY
 
 # Not copied: VCS internals (history holds old secrets we can't sanitize), dependency and tool caches,
 # IDE state. The agent never sees these, and the sync in step 5 must leave them alone.
@@ -163,12 +163,18 @@ class Workspace:
                 files[str(p.relative_to(self.real))] = (data, st.st_mode)
         return files, skipped
 
-    def _mask_texts(self, texts: dict[str, str], mapping: dict[str, str]) -> dict[str, tuple[str, list[str]]]:
+    def _mask_texts(self, texts: dict[str, str], mapping: dict[str, str],
+                    free_text: bool = False) -> dict[str, tuple[str, list[str]]]:
         """{rel: (masked text, one placeholder per replaced span)}. Masked: the detector spans cut per line (a
         span never crosses a line break) minus allowlisted ones, the user's secrets, every occurrence of a value
         masked anywhere (in these texts or already in the mapping, minus allowlisted ones), and literal
-        <SECRET_N> text. New values are added to mapping (not saved). A detector failure raises."""
-        spans = detectors.REGISTRY[DETECTOR](self.real, texts)
+        <SECRET_N> text. New values are added to mapping (not saved). A detector failure raises.
+        Repo files get the full detector (pre_mellum: Mellum2 and the project's verdict file); free text (a
+        prompt) gets the fast one, detector_registry.for_text."""
+        if free_text:
+            spans = detectors.for_text(DETECTOR, self.real)(self.real, texts)  # step 1 + verdict file
+        else:
+            spans = detectors.REGISTRY[DETECTOR](self.real, texts)
         _, allow = self.rules.snapshot()
         found = {rel: self.rules.apply(t, split_lines(t, spans.get(rel, []))) for rel, t in texts.items()}
         # A value masked anywhere is masked everywhere, like the live gateway: what the IDE plugin shows as "known".
@@ -200,7 +206,7 @@ class Workspace:
             return text, 0
         with self._lock:
             mapping = dict(self.mapping)  # kept only once saved: a failed save leaves no unsaved placeholder
-            masked, used = self._mask_texts({"prompt": text}, mapping)["prompt"]
+            masked, used = self._mask_texts({"prompt": text}, mapping, free_text=True)["prompt"]
             if len(mapping) != len(self.mapping):
                 self._save_mapping(mapping)
                 self._mapping = mapping

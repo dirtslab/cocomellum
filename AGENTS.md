@@ -41,14 +41,24 @@ The team's work (the Air bonus and the demo; none of it is part of the scored im
   (shadow copy and sync), `sandbox.py` (bubblewrap around the agent), `rules.py` (per-project user rules, shared
   by the IDE plugin and both gateways), `ide_bridge.py` (JSON-lines bridge for the IntelliJ plugin),
   `acp_smoke.py` (drives an ACP agent the way Air does, without the IDE), `acp_log_summary.py` (summarizes a
-  traffic log), `test_*.py`. It has no Dockerfile and no `sanitize`/`restore` CLI.
+  traffic log), `detector_registry.py` (every detector the gateways and the bridge can run), `verdicts.py` (the
+  shared per-project verdict file), `test_*.py`. The
+  same folder also holds the teammate's scored gateway (`gateway.py`, `Dockerfile`, `preprocessing/`, `semantic/`).
 - `live-gateway/`: **Co-Co Mellum Live**, the second Air gateway. Copilot works on the real repo; a local HTTPS
   proxy masks Copilot's own model requests and restores the streamed answers. See `live-gateway/README.md`.
 - `ide-plugin/`: the IntelliJ plugin (Kotlin, Gradle). It highlights what the detector would mask and writes
   *Not a Secret* / *Mark as Secret* into the rules file both gateways read, through `gateway/ide_bridge.py`.
   See `ide-plugin/README.md`.
-- Both gateways and the bridge use the detectors in `starter/detectors.py` (`MPG_DETECTOR`, default `regex`;
-  the live gateway refuses `mellum`).
+- Both gateways and the bridge get their detectors from `gateway/detector_registry.py` (`MPG_DETECTOR`, default
+  `pre_mellum`): the starter's (`starter/detectors.py`) plus the team's `pre`, `pre_strict` (`gateway/preprocessing/`)
+  and `pre_mellum` (`gateway/semantic/`, Mellum2 decides what step 1 is unsure of; without `MELLUM_KEY` it asks
+  nothing and masks all of it). Repo files get the full detector; free text (ACP prompts, live model requests) gets
+  step 1 only, never a Mellum2 call. Mellum2's answers (and docs verdicts) go into a per-project verdict file,
+  `$MPG_CACHE/verdicts/<project tag>.json` (`gateway/verdicts.py`, hashes only), which the bridge and both
+  gateways read before asking, so a value gets one verdict per project. The live gateway refuses the starter's
+  `mellum`.
+  `gateway/gateway.py`, `gateway/Dockerfile` and `gateway/detectors.py` are the teammate's scored submission
+  (`sanitize`/`restore` CLI), separate from the ACP code; see `notes/preprocessing.md`.
   Their state (shadow copies, mappings, vaults, rules, logs) lives in `~/.cache/mpg`, or in `MPG_CACHE` if set.
 - `bin/`: launchers.
   - `gateway-acp`: ACP entry point of Co-Co Mellum (`gateway/acp_proxy.py`).
