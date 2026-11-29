@@ -289,6 +289,12 @@ Open items:
 | `prompts.py` | Instructions + per item: kind, file, section, key, value, decoded value, step-1 reasons, docs snippets, ±2 lines, kind-specific question; parser for `N: SECRET/SAFE` (unclear = None) |
 | `decide.py` | Flow: scan -> docs verdicts (+ mask internal zones / blocks repo-wide) -> group -> ask in batches (MELLUM_BATCH=8, MELLUM_THREADS=2) until GATEWAY_BUDGET_S (240) -> SAFE = DROP, else MASK -> propagate. No key = mask all ASK (like `pre`). `MELLUM_LOG=<dir>` writes every question + verdict |
 
+Step 2 change (2026-11-29, 20-repo sample seed 35: Mellum 91.37 vs offline 88.16): Mellum2's 20 wrong SAFE answers
+were 13 phones/IPs (mostly `tests/fixtures/*.csv`) and 5 passwords in comments / connect args, while none of its 134
+saved decoys were IP or personal-data candidates. So `ip` and `personal` questions are no longer asked
+(`MELLUM_SKIP_KINDS`, default `ip,personal`, reason `mellum:skipped_kind`), and the prompt no longer calls test
+fixtures / test data SAFE and says passwords in comments or connect calls are SECRET.
+
 Step-1 changes made together with step 2: `ip:private`, `host:internal_label`, `pii:phone` demoted MASK -> ASK
 (they damaged more than they caught on tune); dead code removed; `pipeline.py` split into `scan_repo` / `propagate` /
 `dump_candidates`.

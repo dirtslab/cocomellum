@@ -217,7 +217,11 @@ def decide(repo, files: dict) -> dict:
         if q.kind in ("host", "ip"):
             q.docs = docs.snippets_for(q.rep.cand.value)
     client = MellumClient.from_env(deadline=t0 + budget)
-    verdicts, how = _ask_sampled(client, questions, files, repo) if client and questions else ({}, {})   # 4. ask
+    # kinds Mellum2 is not asked about (stay masked): on dev, ~95% of ASK IPs and ~80% of ASK personal data were real
+    # secrets, and Mellum2's SAFE answers there were mostly leaks. MELLUM_SKIP_KINDS="" asks everything again.
+    skip = {k.strip() for k in os.environ.get("MELLUM_SKIP_KINDS", "ip,personal").split(",") if k.strip()}
+    to_ask = [q for q in questions if q.kind not in skip]
+    verdicts, how = _ask_sampled(client, to_ask, files, repo) if client and to_ask else ({}, {})   # 4. ask
     asked = safe = secret = unclear = 0
     sampled = sum(1 for h in how.values() if h.startswith("sampled"))
     for q in questions:                                           # 5. apply (fail closed)
@@ -232,6 +236,8 @@ def decide(repo, files: dict) -> dict:
             new = "MASK"
             if v is True:
                 why = "mellum:" + ("sampled_secret" if how.get(q.qid) == "sampled_secret" else "secret")
+            elif q.kind in skip:
+                why = "mellum:skipped_kind"
             else:
                 why = "mellum:no_answer" if client else "no_mellum"
         for m in q.members:

@@ -17,12 +17,14 @@ For each numbered item decide whether the value must be hidden (SECRET) or can s
 SECRET: real credentials (passwords, API keys, tokens, private keys, credentials inside URLs or connection strings);
 the company's own internal hostnames, internal endpoints, private IP addresses and own server IPs;
 personal data of real people (names, personal emails, phone numbers, home addresses, IBANs).
-SAFE: placeholders and dummy values, examples from vendor docs, test fixtures and test vectors, hashes, checksums,
+SAFE: placeholders and dummy values, examples from vendor docs, cryptographic test vectors, hashes, checksums,
 ids and version strings, names of variables, keys, algorithms or test cases, public websites and other companies'
 public services, role mailboxes (press@, support@), documentation IP ranges, made-up example people.
 
-Use the file path, the surrounding lines and the docs sentences: a value that looks random is SAFE when it is a
-checksum or test vector, and a plain-looking word is SECRET when it is used as a real password.
+Use the surrounding lines and the docs sentences: a value that looks random is SAFE when it is a checksum or test
+vector, and a plain-looking word is SECRET when it is used as a real password.
+The file path alone never makes a value SAFE: real secrets are often committed in test, fixture and example files.
+A password written in a comment ("login: admin / s3cr3t") or passed to a connect / login function is SECRET.
 Credentials in test files count too: a value assigned to a password / token / secret / key name is SECRET when it
 looks like random letters or digits (e.g. 'aliylbu', 'cvyq_ztseck', a UUID used as a token), even if it is short and
 even if the file is a test. It is SAFE only when it is an obvious placeholder (test, dummy, changeme, xxx, ${VAR}) or
@@ -34,9 +36,9 @@ QUESTION = {
     "credential": "Is this value a real credential (random-looking password, key or token, also in tests) rather than an obvious placeholder, a real word or a name?",
     "prose": "Does this text reveal a real, working password or secret?",
     "host": "Is this host the company's own internal system (rather than a public website or a third-party service)?",
-    "ip": "Is this IP address the company's own server or internal address (rather than an example, test or public service address)?",
-    "person": "Is this the name of a real person (rather than a role, product, example or made-up person)?",
-    "personal": "Is this personal data of a real person (rather than a role address, example or test data)?",
+    "ip": "Is this IP address the company's own server or internal address (rather than a documentation example or a well-known public service address)?",
+    "person": "Is this the name of a real person (rather than a role, product or an obvious made-up name like John Doe)?",
+    "personal": "Is this personal data of a real person (rather than a role address or an obvious dummy like john.doe@example.com)?",
 }
 CONTEXT_LINES = 2
 MAX_LINE = 160
