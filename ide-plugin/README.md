@@ -23,7 +23,7 @@ Design notes and checklist: [`../notes/ide-plugin.md`](../notes/ide-plugin.md).
 
 Scans run as cancellable background tasks with a progress bar. Cancelling a scan the bridge is working on
 restarts the bridge, so the detector stops (and stops spending Mellum2 quota). The plugin never scans on every
-keystroke, because with the `mellum` detector that would use up the team's shared Mellum2 quota.
+keystroke, because with `pre_mellum` or `mellum` that would use up the team's shared Mellum2 quota.
 
 ### Highlight colors
 
@@ -170,8 +170,8 @@ reported as an error. The bridge never falls back to "no secrets". At EOF on std
 ```console
 $ printf '%s\n' '{"id":1,"op":"hello"}' \
     '{"id":2,"op":"scan","project":"/tmp/demo","path":"config/app.yaml","text":"password: hunter2xyz\n"}' \
-  | MPG_CACHE=$(mktemp -d) bin/cocomellum-bridge
-{"id":1,"ok":true,"protocol":1,"detector":"regex","detectors":["entropy","mellum","noop","regex"]}
+  | MPG_DETECTOR=regex MPG_CACHE=$(mktemp -d) bin/cocomellum-bridge
+{"id":1,"ok":true,"protocol":1,"detector":"regex","detectors":["entropy","mellum","noop","pre","pre_mellum","pre_strict","regex"]}
 {"id":2,"ok":true,"spans":[{"start":10,"end":20,"source":"detector"}],"rules_path":"/tmp/tmp.…/rules/demo-….json"}
 ```
 
@@ -347,12 +347,12 @@ Every Python test uses a temporary `MPG_CACHE`; nothing is written to `~/.cache/
   vault knows is masked by `gateway-live`, and by `gateway-acp` only once its own detector finds it too.
 - **Timing.** `gateway-acp` applies a mark at the end of the current turn, when it syncs the shadow copy, and
   `gateway-live` with the next request.
-- **The `mellum` detector is slow and costs quota.** Each scan sends the file's regex and entropy candidates to
-  Mellum2 in batches, using the team's shared key and rate limit (thinking tokens included). A large file can take
-  a minute or more, and a folder scan many minutes. The detector allows itself `GATEWAY_BUDGET_S` (default 240 s,
-  inherited from the IDE's environment) per scan and then masks the rest. The default scan timeout (300 s) sits
-  above that budget. If you raise `GATEWAY_BUDGET_S`, raise the timeout too. Or scan with `regex` and save Mellum2
-  for the files that matter.
+- **The Mellum2 detectors cost time and quota.** They use the team's shared key and rate limit (thinking tokens
+  included). `pre_mellum` (the default) only asks about what its rules are unsure of, reuses the project's recorded
+  verdicts and caches answers, and allows itself `GATEWAY_BUDGET_S` (default 45 s here) per scan before masking
+  the rest. The starter's `mellum` sends every regex and entropy candidate, so a large file can take minutes; its
+  budget defaults to 240 s. The default scan timeout (300 s) sits above both. If you raise `GATEWAY_BUDGET_S`, raise
+  the timeout too. Or scan with `pre` (no network) and save Mellum2 for the files that matter.
 - **Highlights don't follow your typing.** They show the last scan. Rescan after editing.
 - **Not verified headlessly.** The tests run without a GUI. These parts have only been seen in tests, not in a
   real IDE window: the popup menu layout, whether a right-click moves the caret, the colors in light and dark

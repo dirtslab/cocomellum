@@ -1,14 +1,15 @@
-# Preprocessing notes (step 1: candidate generation)
+# Detector notes (step 1: candidate generation, step 2: Mellum2)
 
-Summary of the analysis session on 2026-11-28. Purpose: remember the conversation, and give a coding agent
-enough context to continue without the original chat. Source of truth for the task is `README.md` and
-`AGENTS.md`; this file only records our analysis and plan.
+Started as the summary of the analysis session on 2026-11-28; step 2 and the later results were added on
+2026-11-29 (sections "Code status" onwards). Purpose: remember the conversation, and give a coding agent
+enough context to continue without the original chat. Source of truth for the task is `challenge.md` and
+`../AGENTS.md`; this file only records our analysis, plan and results. The project overview is `../README.md`.
 
 ## Our plan in one line
 
 Two steps: **(1) deterministic preprocessing** that narrows the repo down to a small set of candidate spans,
 each with evidence, sorted into MASK / DROP / ASK; **(2) Mellum2** decides only the ASK bucket.
-This file is about step 1 only. Step 2 is not designed yet.
+The analysis below is about step 1. Step 2 is implemented in `gateway/semantic/`; see "Step 2 status".
 
 ---
 
@@ -254,7 +255,7 @@ Layout: `gateway/` = the submission (Dockerfile path `gateway/Dockerfile`, build
 | `gateway/preprocessing/decode.py` | base64, hex, charcodes, JWT (+ jwt.io sample check) decoders |
 | `gateway/preprocessing/extract.py` | Per file: tokenizer (literals + comments per language family), left-context analysis (assignment / getenv default / `or` default / lookup / call argument), `classify_value`, config-line and inline `KEY=VALUE` parsing, finders (URLs, known tokens, JWT, auth headers, cookies, PEM, charcodes, PII, IPs, hosts, prose passwords), constant folding of split strings |
 | `gateway/preprocessing/pipeline.py` | Repo driver: resolve duplicate spans, repo-wide propagation of confident values, detectors `pre` (MASK+ASK) and `pre_strict` (MASK only), `PRE_DUMP=<dir>` writes all candidates with evidence as JSON |
-| `gateway/gateway.py` | Starter gateway, default detector now `pre`; Dockerfile entrypoint also `--detector pre` |
+| `gateway/gateway.py` | Starter gateway, default detector `pre` at the time (now `pre_mellum`, see "Step 2 status"); Dockerfile entrypoint likewise |
 | `tools/eval.py` | Score a fixed split with the organizers' `score_repo` (`--split tune|holdout|all`, holdout = repo id % 3 == 0) |
 | `tools/rule_stats.py` | Per rule: how often it hits a secret vs a decoy vs an unlabelled line (precision per rule) |
 
@@ -276,7 +277,7 @@ Open items:
 - Biggest remaining damage sources (from `tools/rule_stats.py`): ASK strong_key on low-information values, ASK host:role_word / host:context, MASK ip:private in test fixtures, prose:secret_word_is decoys. These are what step 2 (Mellum2) should decide.
 - Step 2 not started: take `bucket == "ASK"` candidates from `preprocessing.pipeline.candidates()` (each has value, key, kind, reasons, line).
 
-## Step 2 status (written 2026-11-29, not yet run against Mellum2)
+## Step 2 status (written 2026-11-29; live Mellum2 results further down)
 
 `gateway/semantic/` implements step 2; detector `pre_mellum` is now the default in `gateway.py` and the Dockerfile.
 
@@ -385,7 +386,7 @@ Estimate 600–1000 lines. Build order: extract + rules first (largest gain), th
 python organizers/score.py --bench bench/dev --gateway "python gateway/gateway.py --detector ours" --jobs 8 --report report.json
 ```
 
-## Rules compliance (organizer slide + README)
+## Rules compliance (organizer slide + challenge text in `challenge.md`)
 
 Allowed: any number of Mellum calls within limits; own regex and entropy; parsers, decoders, allow/deny lists;
 AI agents to help build it. Banned: any other trained model in the gateway (anything with learned weights);

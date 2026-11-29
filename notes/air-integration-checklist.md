@@ -69,7 +69,7 @@ Env vars: `MPG_CACHE` (default `~/.cache/mpg`), `MPG_DETECTOR` (a `gateway/detec
 | 3 | Restore on the way back (streaming-safe) | ~1–1.5 h | ✅ done (Air check pending) |
 | 4 | Secrets in the prompt never reach Copilot | ~1–1.5 h | ✅ silent masking done (Air check pending); dialog open |
 | 5 | Sync edits back to the real repo | ~1–1.5 h | ✅ done (Air check pending) |
-| 6 | Mellum within rate limits | ~1 h | Robustness |
+| 6 | Mellum within rate limits | ~1 h | partly done (verdict cache, Mellum2 only at session start) |
 | 7 | Session lifecycle and edge cases | if time | Robustness |
 | 8 | Demo prep | ~1 h | Must — don't skip |
 
@@ -150,7 +150,7 @@ One turn ("change the createError error text") produced: `initialize`, `session/
 - [x] `allow_all` decided: **blocked**. `session/set_config_option allow_all=on` and the `/allow-all`, `/yolo`,
       `/permissions` commands get an error, and those commands are removed from Air's command list.
       `MPG_PERMIT_ALLOW_ALL=1` lifts it.
-- [x] Detector: `starter/detectors.py` `regex` by default (no Mellum yet).
+- [x] Detector: `starter/detectors.py` `regex` by default (no Mellum yet). Superseded by the next item.
 - [x] 2026-11-29: the teammate's detectors via `gateway/detector_registry.py`, default `pre_mellum`. `build()` runs
       it on the whole repo (Mellum2 decides step 1's ASK candidates within `GATEWAY_BUDGET_S`, default 45 s here,
       since the build blocks `session/new`; answers cached in `$MPG_CACHE/mellum-answers`). Prompts get step 1
@@ -323,10 +323,13 @@ has `<SECRET_1>`, and the agent side of the log had 0 real secrets.
 - **User rules (IDE plugin, 2026-11-29).** `build()` and `sync()` apply the user's marks. See "User rules from
   the IDE plugin" at the end.
 
-## 6. Mellum within rate limits · ~1 h
+## 6. Mellum within rate limits · partly done
 
-- [ ] Run the full pipeline (heuristics → Mellum) once at `session/new`; cache verdicts by value hash.
-- [ ] Mid-session, send only unseen candidates to Mellum; fail closed (mask) when there's no verdict.
+- [x] Run the full pipeline (heuristics → Mellum) once at `session/new`; cache verdicts by value hash. Done
+      2026-11-29: `build()` runs `pre_mellum` within `GATEWAY_BUDGET_S` (45 s); verdicts go to
+      `$MPG_CACHE/verdicts/<project tag>.json` (`gateway/verdicts.py`), shared with the live gateway and the IDE.
+- [x] Mid-session, fail closed (mask) when there's no verdict. Done differently: prompts never call Mellum2; they
+      get step 1 plus recorded verdicts, and anything unsure is masked.
 - [ ] Re-sanitize only files whose hash changed.
 - [ ] Show progress, e.g. `Gateway: scanned 142 files, masked 17 values`.
 

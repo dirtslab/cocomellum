@@ -144,6 +144,15 @@ class ModelViewTest(unittest.TestCase):
         self.assertIn("model call #3", out)
         self.assertIn("1 earlier item(s) unchanged", out)  # primed with call #1, so #2 isn't printed in full
 
+    def test_new_skips_what_is_logged(self):
+        def stop(_):
+            raise KeyboardInterrupt  # end the follow loop after the existing log was read
+        with mock.patch.object(model_view.time, "sleep", stop):
+            out = self.view("--new")
+        self.assertNotIn("model call", out)
+        self.assertNotIn("failed closed", out)
+        self.assertIn("following…", out)
+
     def test_no_sessions(self):
         empty = Path(tempfile.mkdtemp(dir=_TMP.name))
         err = io.StringIO()

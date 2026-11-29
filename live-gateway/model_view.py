@@ -3,6 +3,7 @@
 
     bin/model-view                  # newest gateway-live session: every model call, only what's new each call
     bin/model-view -f               # follow: print model calls live as they happen (good for demos)
+    bin/model-view -n               # only what happens from now on: follow, skipping what is already logged
     bin/model-view --answers        # also print what the model answered (raw, placeholders and all)
     bin/model-view --full           # print each request in full instead of only what's new since the last one
     bin/model-view --system         # include Copilot's constant system prompt (instructions) and tool list
@@ -390,6 +391,8 @@ def main(argv: list[str] | None = None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     ap.add_argument("log", nargs="?", type=Path, help="session log (default: newest live-*.jsonl)")
     ap.add_argument("-f", "--follow", action="store_true", help="keep running and print new model calls live")
+    ap.add_argument("-n", "--new", action="store_true",
+                    help="skip what is already logged and follow from now on (implies -f)")
     ap.add_argument("--answers", action="store_true", help="also print the model's raw answers")
     ap.add_argument("--full", action="store_true", help="print each request in full, not only what's new")
     ap.add_argument("--system", action="store_true", help="include the system prompt and tool list")
@@ -400,8 +403,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-color", action="store_true")
     ap.add_argument("--list", action="store_true", help="list logged gateway-live sessions and exit")
     a = ap.parse_args(argv)
+    if a.new:
+        a.follow = True
     style = Style(sys.stdout.isatty() and not a.no_color and not os.environ.get("NO_COLOR"))
-    if a.follow:
+    if a.follow and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)  # live output even when piped (e.g. into tee)
 
     if a.list:
@@ -426,19 +431,24 @@ def main(argv: list[str] | None = None) -> int:
     if path:
         print(style.dim(f"session log: {path}"))
         entries, pos = read_entries(path)
-        if a.last:
+        cut = None
+        if a.new:
+            cut = len(entries)
+        elif a.last:
             calls = [i for i, e in enumerate(entries) if is_model_call(e)]
             if len(calls) > a.last:
                 cut = calls[-a.last]
-                # prime the delta with the call just before the cut so the first shown call isn't printed in full
-                prior = [e for e in entries[:cut] if is_model_call(e)]
-                if prior and not a.full and prior[-1].get("id"):
-                    raw = v.body(prior[-1]["id"], ".req.json", 0)
-                    if raw:
-                        with_ctx = parse_request(json.loads(raw))[1]
-                        v.prev = [with_ctx]
-                v.n = len(prior)
-                entries = entries[cut:]
+        if cut is not None:
+            # prime the delta with the call just before the cut so the first shown call isn't printed in full
+            prior = [e for e in entries[:cut] if is_model_call(e)]
+            if prior and not a.full and prior[-1].get("id"):
+                raw = v.body(prior[-1]["id"], ".req.json", 0)
+                try:
+                    v.prev = [parse_request(json.loads(raw))[1]] if raw else []
+                except ValueError:
+                    pass
+            v.n = len(prior)
+            entries = entries[cut:]
         for e in entries:
             v.entry(e)
     if not a.follow:

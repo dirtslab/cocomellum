@@ -96,7 +96,7 @@ The sections below describe the code as of 2026-11-29 (updated after the audit f
 ### Placeholders and the vault (`live-gateway/live_vault.py`)
 
 - **One vault per project** (changed 2026-11-28; it was one global vault): `$MPG_CACHE/live/vaults/<project>-<hash
-  of real path>.json` (`{"<SECRET_N>": value}`, mode 0600, atomic writes, dir 0700). This matches the README's "same
+  of real path>.json` (`{"<SECRET_N>": value}`, mode 0600, atomic writes, dir 0700). This matches the challenge text's "same
   value, same placeholder everywhere in the repo" and its per-repo `mapping.json` starting at `<SECRET_1>`; a value
   from project A is never masked, sent or restored in project B. `VaultSet.resolve()` ties a request to its project:
   Air's ACP sessionId is Copilot's own session id, sent as `x-client-session-id` (model calls) / `x-interaction-id`
@@ -322,7 +322,7 @@ The sections below describe the code as of 2026-11-29 (updated after the audit f
   permission prompt guards that. Tool names come from `response.output_item.added`, keyed by `output_index`:
   in real traffic a custom tool's deltas carry a different item id (`ctc_…`) than that event, and matching by
   id alone would have treated `apply_patch` as unknown and broken every file edit.
-- Masking quality is the detector's (`MPG_DETECTOR`, teammate's work). The repo scan makes values found in one
+- Masking quality is the detector's (`MPG_DETECTOR`, default `pre_mellum`; see `preprocessing.md`). The repo scan makes values found in one
   file masked everywhere else too. A value learned once stays in the vault, so a false positive keeps being masked.
   Since 2026-11-28 the detector doesn't run on Copilot's own system prompt (`instructions`, `tools`, `system`,
   `system`/`developer` messages; `live_vault.SYSTEM_KEYS`). Before that, `KEYWORD_RE` matched "auth" in Copilot's
@@ -358,6 +358,7 @@ compared with the most similar recent request.
 ```bash
 bin/model-view                 # newest session, every model call
 bin/model-view -f --answers    # follow live during a demo, with the model's raw answers
+bin/model-view -n --answers    # same, but only calls from now on (skips what is already logged)
 bin/model-view --last 3 --full --system   # last 3 calls in full, incl. Copilot's system prompt and tool list
 bin/model-view --all           # also /auto, MCP and telemetry (answered locally) lines
 bin/model-view --list          # sessions on disk
@@ -427,7 +428,7 @@ Tests: `(cd live-gateway && MPG_DETECTOR=regex python3 -m unittest test_live_rul
       - Sort the keys: the model's `apply_patch` contained `password: "<SECRET_6>"`, and the real file kept the real
         password.
       The password appeared in 0 of 42 saved request/response bodies; telemetry was answered locally every time.
-- [x] One vault per project, numbered from `<SECRET_1>` (README: one mapping per repo). Live
+- [x] One vault per project, numbered from `<SECRET_1>` (challenge text: one mapping per repo). Live
       with Copilot, two projects: each password was `<SECRET_1>` in its own vault, and neither appeared in any body.
 - [x] No restore into shell/web tool calls, and no learning from Copilot's system prompt.
       Live (2026-11-28): the vault holds only the repo's password, and a turn masked 1 occurrence instead of 23.

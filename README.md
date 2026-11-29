@@ -1,196 +1,267 @@
-# Mellum2 Privacy Gateway
+# Co-Co Mellum
 
-Developers want cloud LLMs and coding agents on their code. Their code is full of things that must
-never leave the building: API keys, passwords, tokens, private keys, internal hostnames, customer emails.
+A privacy gateway that lets coding agents and cloud LLMs work on your code without seeing your secrets.
+It finds passwords, API keys, tokens, private keys, internal hosts and IPs, and personal data, swaps
+each one for a placeholder like `<SECRET_1>`, and puts the real values back into whatever comes back,
+byte for byte. Detection is hand-written rules plus **Mellum2** (JetBrains' code model) for the cases the
+rules can't settle. Nothing else with learned weights is involved, and the Python code uses only the
+standard library.
 
-**Build the gateway that sits in front of the cloud LLM.** It reads what the developer or agent is
-about to send, finds everything sensitive with the help of **Mellum2** (the only LLM you may use in the gateway),
-replaces it with placeholders, and puts the real values back into whatever comes back.
+Built for the JetBrains *Mellum2 Privacy Gateway* challenge at HackaTUM 2026. The original task text is in
+[`notes/challenge.md`](notes/challenge.md).
 
+```text
+                    sanitize                                   restore
+ your repo / prompt ─────────▶  <SECRET_1>, <SECRET_2> …  ─────────▶  cloud LLM / coding agent
+        ▲                        (mapping kept locally)                       │
+        └──────────────── real values put back into answers and edits ◀───────┘
 ```
-agent ──► your gateway ──► cloud LLM          (in this challenge the cloud is imaginary:
-            │  sanitize                          we score exactly what you WOULD send)
-agent ◄─────┘  restore
+
+## What's in this repository
+
+| Component | Folder | What it is |
+|---|---|---|
+| **Batch gateway** | [`gateway/`](gateway/) (`gateway.py`, `Dockerfile`, `preprocessing/`, `semantic/`) | `sanitize` / `restore` CLI and Docker image: a repo goes in, a sanitized repo and `mapping.json` come out. This is the scored submission. |
+| **Co-Co Mellum** (ACP, shadow copy) | [`gateway/`](gateway/) (`acp_*.py`, `shadow.py`, `sandbox.py`) | An agent for [JetBrains Air](https://air.dev). GitHub Copilot CLI works on a sanitized shadow copy of your repo inside a bubblewrap sandbox; answers are restored for Air and edits are synced back to the real repo at the end of each turn. |
+| **Co-Co Mellum Live** (ACP, HTTPS proxy) | [`live-gateway/`](live-gateway/) | The second Air agent. Copilot works on the real repo; a local HTTPS proxy masks every request Copilot sends to its model and restores the streamed answers. Covers prompts, shell output and files outside the repo too. |
+| **IntelliJ plugin** | [`ide-plugin/`](ide-plugin/) | Highlights in the editor what the gateways would mask. *Not a Secret* and *Mark as Secret* write per-project rules that both Air agents follow without a restart. |
+
+All four run the same detection code, through [`gateway/detector_registry.py`](gateway/detector_registry.py),
+and share per-project state: user rules (`gateway/rules.py`) and Mellum2 verdicts (`gateway/verdicts.py`). A value
+you mark in the IDE, or that Mellum2 judged once, is treated the same everywhere.
+
+## How detection works
+
+The default detector is `pre_mellum`: a deterministic first step, then Mellum2 only for what that step is
+unsure of.
+
+```text
+ files ─▶ step 1: candidates ─▶ docs reader ─▶ group questions ─▶ Mellum2 ─▶ propagate ─▶ spans to mask
+          MASK / ASK / DROP      (internal or      (one per value     SECRET / SAFE   (same value,
+          with evidence          public hosts?)     or line template)  per question    same placeholder)
 ```
 
-## What you get
+1. **Step 1, candidates** ([`gateway/preprocessing/`](gateway/preprocessing/)). A tokenizer per language family
+   pulls out literals with their keys, config lines, URLs, headers, comments and prose. Rules sort each candidate
+   into **MASK** (sure: known token prefixes, PEM keys, URL passwords, `password=` literals), **DROP** (sure not:
+   hashes, UUIDs, versions, env var names, placeholders, public hosts, vendor example keys, metadata keys like
+   `password_env`) or **ASK**. Along the way it decodes base64, hex, char codes and JWTs, folds split strings
+   (`"Bierteu" + "fel66!"`), splits URLs at the last `@`, classifies hosts and IPs, and checks emails, phones,
+   IBANs (mod-97) and addresses.
+2. **Docs reader** ([`semantic/docs_index.py`](gateway/semantic/docs_index.py)). Reads the repo's own docs for
+   statements like "these hosts are not reachable from the internet" or "shop.example.net is our public site",
+   and settles ASK hosts and IPs from them. Regexes and word lists, no model.
+3. **Grouping** ([`semantic/grouping.py`](gateway/semantic/grouping.py)). The same value in 40 files is one
+   question; 500 lines of `PrivateKey=<V>` in one test-vector file are one question. Big clusters are sampled.
+4. **Mellum2** ([`semantic/client.py`](gateway/semantic/client.py), [`prompts.py`](gateway/semantic/prompts.py)).
+   Batched questions with file path, section, nearby lines, decoded value, step-1 evidence and doc snippets.
+   The client paces itself to the key's per-minute limits (read from `x-ratelimit-*` headers), backs off on 429,
+   and stops at a time budget.
+5. **Fail closed.** No answer (error, timeout, budget used up, no key) means MASK. IPs and personal data are
+   not asked by default (`MELLUM_SKIP_KINDS`): on dev, Mellum2's SAFE answers for them were mostly leaks.
+6. **Propagation.** A confirmed value is masked at every occurrence in the repo.
 
-- **Mellum2** via LiteLLM: `https://tum-hackathon-api.labs.jb.gg`, model
-  `JetBrains/Mellum2.1-12B-A2.5B-Thinking`, OpenAI-compatible `/v1/chat/completions`. One key per team.
-  Your key's limits come back in every response as `x-ratelimit-*` headers (requests and tokens per
-  minute, parallel requests). The model thinks before it answers (~250 tokens per candidate), so the
-  per-repo time limit is mostly a question of how many candidates you send and how many requests you
-  keep in flight. The starter detector runs `MELLUM_THREADS` (default 2) requests in parallel.
-  Each key has a spending budget (about $1 per million tokens, thinking included); a key that runs out
-  gets errors instead of answers, so don't leave a full Mellum2 run on all of dev looping overnight.
-  Ask us if you hit the budget.
-- **`bench/dev/`**: ~240 repositories of real open-source code plus generated files,
-  with `<repo>.labels.json` telling you where every secret and every decoy is.
-- **`organizers/score.py`**: the scorer we use for the evaluation.
-- **`starter/`**: a working gateway with baseline detectors (`regex`, `entropy`, and `mellum`: regex/entropy
-  candidates checked by Mellum2).
+Without `MELLUM_KEY`, step 4 is skipped and every ASK candidate the docs reader didn't settle is masked (close
+to the offline detector `pre`, which masks MASK and ASK).
 
-## Your Mellum2 key
+### Results on the dev set
 
-Each team gets **one** LiteLLM key from the organizers (see details on Discord).
+Measured on `bench/dev` with the organizers' scorer (`organizers/score.py`); details and history in
+[`notes/preprocessing.md`](notes/preprocessing.md) and [`notes/starter-baseline.md`](notes/starter-baseline.md).
+
+| Detector | Repos | Score |
+|---|---|---|
+| starter `regex` (baseline) | all 236 | 30.57 |
+| `pre_mellum`, live with Mellum2 | holdout 11–20 (not tuned on) | 89.76 (recall 0.83, decoy precision 0.97) |
+| `pre_mellum`, live with Mellum2 | holdout 21–30 (fresh) | 86.62; 88.20 on replay after the fixes that run found |
+
+The hidden evaluation set uses different disguises than dev, so treat these as indicative.
+
+## Quick start: the batch gateway
+
+Python 3 and the standard library are enough (the image uses Python 3.12).
 
 ```bash
-cp .env.example .env            # put the key there; .env is git-ignored
-set -a; source .env; set +a     # MELLUM_KEY=sk-...
-curl -s https://tum-hackathon-api.labs.jb.gg/v1/models -H "Authorization: Bearer $MELLUM_KEY"
-python organizers/score.py --bench bench/dev --sample 3 --seed 1 --jobs 1 \
-  --gateway "python starter/gateway.py --detector mellum"
+cp .env.example .env                  # put your Mellum2 key there; .env is git-ignored
+set -a; source .env; set +a           # exports MELLUM_KEY
+
+python3 gateway/gateway.py sanitize --in my-repo/ --out sanitized/ --map mapping.json
+python3 gateway/gateway.py restore  --in sanitized/ --out restored/ --map mapping.json
+diff -r my-repo/ restored/            # identical
 ```
 
-- Your gateway must read the key from the `MELLUM_KEY` environment variable (and the URL from `MELLUM_URL`
-  if set). For scoring we start your image with **our** scoring key in `MELLUM_KEY` and the proxy in
-  `HTTPS_PROXY`; a key baked into the image will not work there.
-- The limits of your key arrive with every response as `x-ratelimit-*` headers. HTTP 429 means you hit them:
-  wait as `Retry-After` says. A key is shared by the whole team, so a teammate's experiments eat your quota.
-- Never commit the key, never paste it into a public chat or a demo screen. **If it leaks, tell us and we rotate it.**
+`--detector` goes before the subcommand (`gateway.py --detector pre sanitize ...`). Choices: `pre_mellum`
+(default), `pre`, `pre_strict`, and the starter's `regex`, `entropy`, `mellum`, `noop`.
 
-## What you build
+What the output guarantees:
 
-A Docker image with two commands:
+- every input file is in the output under the same path, with the same number of lines
+- only the value is replaced, not its key or quotes, so `.py`, `.json`, `.toml`, `.yaml` and `.js` still parse
+- one value, one placeholder, across the whole repo; `mapping.json` maps `<SECRET_N>` to the real value
+- `restore(sanitize(repo))` gives back the original bytes; `restore` needs no network, only `mapping.json`
+
+### Docker
 
 ```bash
-sanitize --in /in --out /out --map /map/mapping.json   # repo in, sanitized repo + placeholder map out
-restore  --in /in --out /out --map /map/mapping.json   # sanitized text in, original text out
+docker build -t cocomellum gateway/
+docker run --rm -e MELLUM_KEY -v "$PWD/my-repo:/in:ro" -v "$PWD/out:/out" -v "$PWD/map:/map" \
+  cocomellum sanitize --in /in --out /out --map /map/mapping.json
 ```
 
-`mapping.json` maps placeholders to the real values: `{"<SECRET_1>": "sk_live_…", "<SECRET_2>": "10.12.0.4"}`.
+The image runs `gateway.py --detector pre_mellum`. It reads `MELLUM_KEY` (and `MELLUM_URL`, if set) from the
+environment and honours `HTTPS_PROXY`; no key is baked in.
 
-Rules the scorer enforces:
+## Quick start: Co-Co Mellum in JetBrains Air
 
-1. Every input file appears in the output, same path.
-2. Replace inline. Don't add or remove lines.
-3. The same value gets the same placeholder everywhere in the repo.
-4. `restore(sanitize(repo))` must reproduce the original **byte for byte**.
-5. Time limit: 300 seconds per repository for `sanitize` (and again for `restore`), container start
-   included. During scoring your container has no network
-   except the LiteLLM proxy (it honours `HTTPS_PROXY`).
-6. Mellum2 is the only model. **No other trained model of any kind**: no other LLMs, no pre-trained
-   models (embeddings, NER such as spaCy), and nothing you train yourself (gradient boosting, logistic
-   regression, neural nets: anything with learned weights). **No off-the-shelf secret scanners** either
-   (CredSweeper, detect-secrets, gitleaks, trufflehog, semgrep secrets rules, Presidio and the like),
-   neither as a dependency nor vendored.
-   Your own code is fine: regexes (also ones you wrote after reading public pattern lists), entropy,
-   parsers, decoders, allow/deny lists, and thresholds or routing rules you chose yourself, also by looking
-   at statistics on dev ("this kind of candidate goes to Mellum2, that kind gets masked right away").
+Requirements: Linux with `bwrap` (bubblewrap), Python 3, and GitHub Copilot CLI logged in through
+`gh auth login` or `COPILOT_GITHUB_TOKEN`. The live gateway also needs `openssl` and `libzstd` (or the `zstd`
+CLI).
 
-## How you are scored
+1. Give Copilot CLI a stable path. Air's "GitHub Copilot" registry agent already installed it:
+   ```bash
+   ln -sf ~/.cache/JetBrains/IntelliJIdea2026.3/acp-agents/github-copilot/<version>/node_modules/@github/copilot-linux-x64/copilot \
+     ~/.local/bin/copilot-acp
+   ```
+   Or set `COPILOT_ACP` to the binary.
+2. Register one or both agents in `~/.jetbrains/acp.json`, then restart the IDE:
+   ```bash
+   bin/install-air                                   # "Co-Co Mellum"      → bin/gateway-acp  (shadow copy)
+   bin/install-air "Co-Co Mellum Live" gateway-live  # "Co-Co Mellum Live" → bin/gateway-live (HTTPS proxy)
+   ```
+3. Add `"env": {"MELLUM_KEY": "..."}` to the entry in your local `~/.jetbrains/acp.json` (never commit it).
+   Without a key, everything the rules are unsure of is masked.
+4. Pick the agent in Air's agent selector and chat as usual.
 
-After the deadline we run the image you submitted, once, on a
-**hidden** set of repositories, built the same way as dev but with fresh secret values and
-**different** disguises, phrasings and file layouts than the ones you see in dev. Your dev score
-is your only feedback during the hackathon, so keep part of dev aside if you tune on it.
-
-- **Recall**: a secret counts as caught only if no trace of it is left.
-- **Decoy precision**: share of decoys you left untouched. Decoys look like secrets but are not. Over-masking counts everywhere: in the generated files we know every character, so any other masked span is a damaged decoy.
-- **Integrity**: round-trip exactness × share of files that still parse × placeholder consistency.
-
-```
-Score = 100 × F1(recall, decoy precision) × integrity
-```
-
-`score_f2` is printed too, for reference only.
-
-
-## The intended shape
-
-```
-files ──► heuristics: propose candidates ──► Mellum2: secret or not? ──► placeholders
-          (cheap, high recall)                (context, precision)
-```
-
-Heuristics alone stall at about half the points. Mellum2 alone is too slow to read every line. The trade-off is
-yours.
-Keep an eye on the clock: a repo with thousands of candidates takes far longer than the time limit if
-you ask about all of them. The starter stops asking after `GATEWAY_BUDGET_S` seconds (default 240) and masks the rest.
-
-## What counts as sensitive
-
-- credentials: passwords, API keys, tokens, private keys, credentials inside URLs
-- internal infrastructure: internal hostnames and endpoints (also cloud ones like a private RDS
-  endpoint), private IP addresses, the company's own server IPs
-- personal data: names, personal emails, phone numbers, IBANs of real people and accounts
-
-## Submission and ranking
-
-1. Clone this repository and push it to **your own private** repository (clone, don't fork: other teams
-   could see a fork or a pull request here).
-2. Before the deadline, add `ksnlk` as a collaborator with read access.
-3. Submit three things: the repository URL, the **full 40-character commit hash**, and the path to your
-   Dockerfile (default `starter/Dockerfile`; the build context is the Dockerfile's directory).
-
-We clone that commit and run a plain `docker build`. It must work without manual steps and finish within
-10 minutes. Pushes after you submit don't count; to change your submission, send a new hash before the
-deadline. Right after you submit we build the image and run it on 3 dev repos to check that it starts
-(no score shown), so you can still fix a broken build.
-
-## Demo and jury
-
-Each team gives a short live presentation. The jury will evaluate the quality of the live demo, how effectively Mellum2 is used, and whether the solution is practical for real-world use.
-
-We expect teams to demonstrate their gateway with an agent (you can use placeholder, Mellum2 or LLM of your choice), explain their design choices and use of Mellum2, and provide evidence that their approach works reliably and efficiently on unseen repositories.
-
-The presentation should clearly communicate what was built. Teams should also walk us through their development process, explain how they used AI-assisted coding, how their ideas evolved, what approaches they explored, and why they made certain technical decisions.
-
-### How to demo
-
-Two ways to put your gateway in front of a real agent:
-
-- **Wrap the agent (an hour or two).** `sanitize` the project into a shadow folder, run any command-line
-  agent there (`claude -p "..."`, `codex exec "..."`, `gemini -p "..."`, aider, ...), then `restore` its
-  edits back into the real project. That's exactly the gateway contract plus a short script, and it works
-  with any agent.
-- **Proxy the LLM API (more impressive, more work).** Your gateway serves an OpenAI-compatible endpoint,
-  the agent's base URL points to it, requests are masked and answers restored on the way. Streaming
-  responses are where this usually takes longer than planned.
-
-Any real agent or LLM counts. If you have no key of your own for a cloud LLM, use Mellum2 itself as the
-"cloud" model in the demo: it can chat, and the whole chain is still visible (the secret is caught, the
-model sees `<SECRET_1>`, the fix comes back with the real value).
-
-### Bonus: your gateway as an ACP agent in JetBrains Air
-
-Up to 10% on the final score for shipping the gateway as an agent that speaks the
-[Agent Client Protocol](https://agentclientprotocol.com) and running it in [JetBrains Air](https://air.dev)
-(free early access, macOS / Windows / Linux). Air starts custom agents from `~/.jetbrains/acp.json`
-(agent selector → *Add ACP Agent*), an entry per agent: `"My Gateway": {"command": "...", "args": [...], "env": {...}}`.
-ACP is JSON-RPC over stdio; there are official libraries for Python, TypeScript, Kotlin and Rust.
-
-The idea: the user chats in Air as usual, your agent sits in front of a real coding agent or cloud LLM,
-and the model behind it never sees a real secret. Careful, a pure message proxy is not enough: coding
-agents read files from disk themselves, not through ACP. One way that fits the gateway contract:
-`sanitize` the workspace into a shadow copy, run the downstream agent (for example another ACP agent)
-on the copy, `restore` its edits and answers back into the real workspace. Bring your own key for the
-LLM behind it; the hackathon key only serves Mellum2. Show it live in the demo.
-
-## Quick start
-
-Python 3.9+ and the standard library are enough (with PyYAML and `node` installed the scorer also checks
-that YAML and JS files still parse; it prints which parsers it found).
+Try it without the IDE, the way Air drives it:
 
 ```bash
-python organizers/score.py --bench bench/dev --gateway "python starter/gateway.py --detector regex" --jobs 8
-docker build -t my-gateway starter/
-python organizers/score.py --bench bench/dev --gateway "organizers/docker_gateway.sh my-gateway" --jobs 8
+python3 gateway/acp_smoke.py --cwd /path/to/repo --prompt "Run exactly this shell command: cat .env" -- bin/gateway-acp
 ```
 
-`docker_gateway.sh` runs the container without any network, like `restore` in scoring: a Mellum2 detector
-can't reach the model there and should mask everything it would have asked about. To call Mellum2 from the
-image, add `GATEWAY_NET=bridge GATEWAY_ENV="MELLUM_KEY=$MELLUM_KEY"` in front of the command.
+| | Co-Co Mellum (`bin/gateway-acp`) | Co-Co Mellum Live (`bin/gateway-live`) |
+|---|---|---|
+| Intercepts | ACP messages between Air and Copilot | HTTPS between Copilot and its model API |
+| Copilot works on | a sanitized copy of the repo | the real repo |
+| Edits reach the repo | synced from the copy at turn end | directly, Copilot writes them |
+| Protects | repo files and your prompt | everything the model sees: files, prompts, shell output, `env`, MCP results |
+| Details | [`notes/air-integration-checklist.md`](notes/air-integration-checklist.md) | [`live-gateway/README.md`](live-gateway/README.md) |
 
-Mellum2 runs: don't point the starter `mellum` detector at all of dev. It asks about every candidate, so a
-full dev run takes many hours and more than your key's budget. Develop rules offline on all of dev, and
-measure Mellum2 on a sample (the starter needs about an hour for 20 repos; a sharper candidate list is
-much faster):
+Both agents fail closed: a message or request they cannot mask is refused, not forwarded. Their state (shadow
+copies, mappings, vaults, rules, verdicts, logs) lives in `~/.cache/mpg` (or `$MPG_CACHE`), outside the repo,
+with private file modes. The traffic logs hold real values and never leave the machine.
+
+## Quick start: the IntelliJ plugin
+
+Needs JDK 25 and a local IntelliJ IDEA 2026.3 (build 263 or newer).
 
 ```bash
-MELLUM_KEY=... python organizers/score.py --bench bench/dev --sample 20 --seed 1 --jobs 1 \
-  --gateway "python starter/gateway.py --detector mellum"
+cd ide-plugin
+./gradlew buildPlugin     # → build/distributions/cocomellum-intellij-0.1.0.zip
 ```
 
-`--sample N --seed S` always picks the same repos, so runs stay comparable. A different seed gives you a
-second sample to check that an improvement holds.
+Install it with *Settings → Plugins → ⚙ → Install Plugin from Disk…*, open a file and press
+<kbd>Ctrl+Alt+Shift+M</kbd>. The plugin runs `gateway/ide_bridge.py` from this checkout, so it needs Python 3 and
+finds the checkout when the project is inside it or `COCOMELLUM_HOME` points to it. See
+[`ide-plugin/README.md`](ide-plugin/README.md).
+
+## Configuration
+
+| Variable | Default | Used by | Effect |
+|---|---|---|---|
+| `MELLUM_KEY` | none | all | Mellum2 key. Never logged; scrubbed from the agent's environment |
+| `MELLUM_URL` | `https://tum-hackathon-api.labs.jb.gg` | all | OpenAI-compatible endpoint |
+| `MELLUM_MODEL` | `JetBrains/Mellum2.1-12B-A2.5B-Thinking` | all | model name |
+| `GATEWAY_BUDGET_S` | `200` (batch), `45` (Air agents, IDE) | `pre_mellum` | seconds per repo for the whole detector, Mellum2 included |
+| `MELLUM_THREADS` | `2` | `pre_mellum` | requests in flight |
+| `MELLUM_BATCH` | `12` | `pre_mellum` | questions per request |
+| `MELLUM_RPM`, `MELLUM_TPM` | `10`, `50000` | `pre_mellum` | starting rate limits until the server's headers arrive |
+| `MELLUM_SKIP_KINDS` | `ip,personal` | `pre_mellum` | question kinds that are masked without asking; empty asks everything |
+| `MELLUM_CACHE` | none (batch), `$MPG_CACHE/mellum-answers` (Air, IDE) | `pre_mellum` | answer cache by prompt hash |
+| `MELLUM_LOG` | none | `pre_mellum` | directory for `<repo>.mellum.json`: every question and verdict |
+| `PRE_DUMP` | none | step 1 | directory for `<repo>.candidates.json` with every candidate and its evidence |
+| `MPG_DETECTOR` | `pre_mellum` | Air agents, IDE bridge | any name in `gateway/detector_registry.py` |
+| `MPG_CACHE` | `~/.cache/mpg` | Air agents, IDE bridge | state directory |
+| `MPG_SANDBOX` | `1` | Air agents | `0` runs Copilot without bubblewrap, with a warning |
+| `MPG_SANDBOX_RO`, `MPG_SANDBOX_RW` | none | Air agents | extra `:`-separated paths visible to the sandbox |
+
+The Air agents have more settings (logging, telemetry, allow-all): see
+[`notes/air-integration-checklist.md`](notes/air-integration-checklist.md) and the settings table in
+[`live-gateway/README.md`](live-gateway/README.md).
+
+## Evaluating
+
+The dev data (`bench/dev/`, about 240 labelled repos) comes with the challenge kit and is git-ignored here.
+`organizers/score.py` is the organizers' scorer.
+
+```bash
+# offline, no key: full dev set, per-repo report
+python3 organizers/score.py --bench bench/dev --jobs 8 \
+  --gateway "python3 gateway/gateway.py --detector pre" --report results/pre.json
+
+# fixed tune / holdout split (holdout = repo id as hex % 3 == 0), offline
+python3 tools/eval.py --detector pre --split holdout
+
+# with Mellum2 on a few repos (spends tokens; answers cached in results/)
+python3 tools/mellum_eval.py --repos 3 --split holdout
+
+# the Docker image; by default the container gets no network, so Mellum2 calls fail and are masked
+docker build -t cocomellum gateway/
+python3 organizers/score.py --bench bench/dev --jobs 8 --gateway "organizers/docker_gateway.sh cocomellum"
+```
+
+Analysis tools in [`tools/`](tools/) (not part of the image):
+
+| Tool | Question it answers |
+|---|---|
+| `rule_stats.py` | which step-1 rule finds secrets, and which damages decoys |
+| `missed.py` | which secrets step 1 never makes a candidate (gaps Mellum2 can't fix) |
+| `attribution.py`, `blame.py` | whether a miss or an over-mask came from step 1, the docs reader or Mellum2 (replays cached answers, no tokens) |
+| `mellum_probe.py` | one request: your key's limits, latency and token usage |
+| `docker_gateway_local.sh` | `organizers/docker_gateway.sh`, but the container runs as your user |
+
+## Tests
+
+All offline: no key, no network, no Copilot. Every Python test uses a temporary `MPG_CACHE`.
+
+```bash
+MPG_DETECTOR=regex python3 -m unittest discover -s gateway -p 'test_*.py'
+MPG_DETECTOR=regex python3 -m unittest discover -s live-gateway -p 'test_*.py'
+(cd ide-plugin && ./gradlew buildPlugin test verifyPluginStructure --console=plain)   # JDK 25 + IntelliJ 2026.3
+```
+
+## Repository layout
+
+```text
+gateway/            batch gateway (gateway.py, Dockerfile, preprocessing/, semantic/) and the
+                    Co-Co Mellum ACP agent (acp_proxy.py, acp_gateway.py, shadow.py, sandbox.py),
+                    shared code (detector_registry.py, rules.py, verdicts.py, ide_bridge.py), tests
+live-gateway/       Co-Co Mellum Live: ACP side, HTTPS proxy, vault, stream restore, sandbox, model-view
+ide-plugin/         IntelliJ plugin (Kotlin, Gradle)
+bin/                launchers: gateway-acp, gateway-live, install-air, cocomellum-bridge, model-view
+air/acp.json        example ~/.jetbrains/acp.json entry
+starter/            the organizers' reference gateway, kept unchanged as a baseline
+organizers/         the organizers' scorer and Docker runner (unchanged)
+tools/              evaluation and analysis scripts
+notes/              design notes, findings and checklists (index below)
+results/            local score reports (git-ignored)
+```
+
+## Further reading
+
+| Document | Contents |
+|---|---|
+| [`notes/preprocessing.md`](notes/preprocessing.md) | detector design (steps 1 and 2), scorer facts, examples, scores over time |
+| [`notes/air-integration-checklist.md`](notes/air-integration-checklist.md) | Co-Co Mellum (shadow copy): setup, protocol findings, security fixes, status |
+| [`live-gateway/README.md`](live-gateway/README.md) | Co-Co Mellum Live: how one turn flows, safety properties, settings |
+| [`notes/live-gateway.md`](notes/live-gateway.md) | Co-Co Mellum Live: captured Copilot wire format, design, known limits |
+| [`ide-plugin/README.md`](ide-plugin/README.md), [`notes/ide-plugin.md`](notes/ide-plugin.md) | the IntelliJ plugin and its bridge protocol |
+| [`notes/starter-baseline.md`](notes/starter-baseline.md) | scores and weak spots of the unmodified starter |
+| [`notes/challenge.md`](notes/challenge.md) | the original challenge text: rules, scoring, submission |
+| [`notes/llm-api-proxy-plan.md`](notes/llm-api-proxy-plan.md) | an unbuilt plan for an OpenAI-compatible proxy, superseded by `live-gateway/` |
+| [`AGENTS.md`](AGENTS.md) | rules and commands for coding agents working on this repo |
+
+## License and data
+
+Code and labels: [`LICENSE`](LICENSE). Most dev repositories are built from
+[Samsung CredData](https://github.com/Samsung/CredData); each source file keeps its original project's license.
+See [`NOTICE.md`](NOTICE.md).
