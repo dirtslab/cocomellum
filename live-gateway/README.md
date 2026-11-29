@@ -25,33 +25,43 @@ copied.
 ## The big picture
 
 ```text
- ┌────────────────┐  ACP (JSON-RPC  ┌──────────────────┐  ACP (stdio)  ┌──────────────────┐
- │ JetBrains Air  │◀───over stdio)─▶│  live_gateway.py │◀─────────────▶│   Copilot CLI    │
- │ (you chat here)│                 │  scan, notices   │               │  (sandboxed)     │
- └────────────────┘                 └────────┬─────────┘               │  reads/edits the │
-                                             │ starts both             │  REAL repo       │
-                                             ▼                         └────────┬─────────┘
-                                    ┌──────────────────┐   HTTPS_PROXY=         │ every HTTPS
-                                    │   live_mitm.py   │◀───127.0.0.1:port──────┘ request
-                                    │  local HTTPS     │
-                                    │  proxy           │   mask ▲ requests   ┌───────────────────────────┐
-                                    │                  │──────────TLS───────▶│ api.*.githubcopilot.com   │
-                                    │  project vaults  │◀─────────────────── │ Copilot's model (your plan│
-                                    └──────────────────┘   restore ▼ stream  │ sees only <SECRET_N>      │
-                                                                             └───────────────────────────┘
+ ┌────────────────┐   ACP / stdio    ┌───────────────────────┐   ACP / stdio    ┌─────────────────────────┐
+ │ JetBrains Air  │◀────────────────▶│ live_gateway.py       │◀────────────────▶│ Copilot CLI             │
+ │ (chat, diffs)  │   (unchanged)    │ repo scan             │                  │ sandboxed (bwrap)       │
+ └────────────────┘                  │ turn notices          │                  │ reads + edits the       │
+                                     │ starts proxy + Copilot│                  │ REAL repo               │
+                                     └───────────┬───────────┘                  └────┬────────────────────┘
+                                                 │                         requests  │               ▲ restored stream
+                                                 │ scan_repo()     via HTTPS_PROXY,  │               │ (real values)
+                                                 ▼                trusts gateway CA  ▼               │
+                                     ┌───────────────────────┐                  ┌────────────────────┴────┐
+                                     │ one vault per project │ learn + look up  │ live_mitm.py            │
+                                     │ placeholder ↔ value   │◀────────────────▶│ local HTTPS proxy       │┄┄▶ telemetry.*
+                                     └───────────────────────┘                  │ 127.0.0.1:port + token  │    answered locally,
+                                                                                │ mask out, restore in    │    never forwarded
+                                                                                └────┬────────────────────┘
+                                                                     masked request  │               ▲ streamed answer
+                                                                  (<SECRET_N> only)  │               │ (<SECRET_N> only)
+                                                                                     ▼               │
+                                                                                ┌────────────────────┴────┐
+                                                                                │ api.*.githubcopilot.com │
+                                                                                │ Copilot's model         │
+                                                                                └─────────────────────────┘
 ```
+
+The same diagram, rendered (identical boxes and arrows):
 
 ```mermaid
 flowchart LR
-    Air["JetBrains Air<br/>(chat, diffs)"] <-- "ACP / stdio<br/>relayed unchanged" --> GW["live_gateway.py<br/>repo scan · turn notices"]
-    GW <-- "ACP / stdio" --> CP["Copilot CLI<br/>sandboxed, real repo"]
-    CP -- "HTTPS via HTTPS_PROXY<br/>(trusts the gateway CA)" --> MITM["live_mitm.py<br/>local HTTPS proxy"]
+    Air["JetBrains Air<br/>(chat, diffs)"] <-- "ACP / stdio<br/>(unchanged)" --> GW["live_gateway.py<br/>repo scan<br/>turn notices<br/>starts proxy + Copilot"]
+    GW <-- "ACP / stdio" --> CP["Copilot CLI<br/>sandboxed (bwrap)<br/>reads + edits the REAL repo"]
+    GW -- "scan_repo()" --> V[("one vault per project<br/>placeholder ↔ value")]
+    CP -- "requests via HTTPS_PROXY,<br/>trusts gateway CA" --> MITM["live_mitm.py<br/>local HTTPS proxy<br/>127.0.0.1:port + token<br/>mask out, restore in"]
+    MITM -- "restored stream<br/>(real values)" --> CP
+    V <-- "learn + look up" --> MITM
+    MITM -. "answered locally,<br/>never forwarded" .-> TEL["telemetry.*"]
     MITM -- "masked request<br/>(#lt;SECRET_N#gt; only)" --> API["api.*.githubcopilot.com<br/>Copilot's model"]
     API -- "streamed answer<br/>(#lt;SECRET_N#gt; only)" --> MITM
-    MITM -- "restored stream<br/>(real values)" --> CP
-    MITM -. "answered locally,<br/>never forwarded" .-> TEL["telemetry.*"]
-    V[("one vault per project<br/>placeholder ↔ value")] --- MITM
-    GW -- "scan_repo()" --> V
 ```
 
 **Why this works without copying the repo:** an agent is a loop around HTTP calls to a model. Each call

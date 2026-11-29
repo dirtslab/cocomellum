@@ -122,6 +122,8 @@ Other formats to support (standard public shapes):
   only re-reads changed files.
 - The gateway adds the text of its own CA private key to the vault, so even if the agent reads it the model
   only sees a placeholder. The vault file protects itself the same way: every value in it is known.
+- **User rules** from the IDE plugin: each project vault applies the project's rules file. See
+  "User rules from the IDE plugin" below.
 
 ### Stream restore (`live-gateway/live_stream.py`)
 
@@ -238,6 +240,55 @@ Other formats to support (standard public shapes):
   restored. Non-streamed JSON is decoded first, so the escape doesn't matter there.
 - With `NODE_EXTRA_CA_CERTS` already set (this machine sets `/etc/ssl/certs/ca-certificates.crt`), Copilot gets
   `ca/bundle.pem` (the user's PEM plus ours).
+
+## Seeing what the model received (`bin/model-view`)
+
+`bin/model-view` (`live-gateway/model_view.py`) prints, per model call, what Copilot's model actually got. It reads
+the proxy's saved request bodies (`logs/live-bodies/<id>.req.json`, written *after* masking) and the raw upstream
+answers (`<id>.resp`). It never opens the vault, so it can only show placeholders, never real values. Placeholders
+are highlighted. Each request resends the whole conversation, so by default it prints only the items that are new
+compared with the most similar recent request.
+
+```bash
+bin/model-view                 # newest session, every model call
+bin/model-view -f --answers    # follow live during a demo, with the model's raw answers
+bin/model-view --last 3 --full --system   # last 3 calls in full, incl. Copilot's system prompt and tool list
+bin/model-view --all           # also /auto, MCP and telemetry (answered locally) lines
+bin/model-view --list          # sessions on disk
+```
+
+Formats: Responses (HTTP and WebSocket `response.create`), Chat Completions and Anthropic Messages, for both
+requests and answers (SSE or JSON). Reasoning items are encrypted and shown as such. Needs
+`MPG_LIVE_LOG_BODIES=1` (the default).
+
+## User rules from the IDE plugin
+
+Added 2026-11-29. The IntelliJ plugin ([`ide-plugin/`](../ide-plugin/README.md)) writes the user's marks into
+a per-project rules file, `$MPG_CACHE/rules/<name>-<sha256(realpath)[:10]>.json` (same tag as the vault), through
+`gateway/rules.py`. *Mark as Secret* adds a raw value to `secrets`, and *Not a Secret* adds `sha256` + hint to
+`not_secrets`. The live gateway reads the file like this (`live-gateway/live_vault.py`):
+
+- `VaultSet.for_root` gives each project vault `Rules.for_project(real)`. The `_no-project` vault has no rules.
+- `Vault._sync_rules()` runs at vault open and at the start of `mask_text`, `learn_json`, `learn_text` and
+  `scan_repo`. It costs one `stat` of the rules file. When the rules generation changed, it adds the user
+  secrets to the vault (`add_values`), reloads the allowlist and bumps `generation`, which rebuilds the
+  known-value alternation. So a mark made in the IDE applies to the **next request**, without a restart.
+- User secrets are then ordinary vault values: masked at every occurrence, raw and JSON-escaped, in Copilot's
+  system prompt too, and restored in replies.
+- Allowlisted values are dropped from the detector spans in `_learn`, after the detector LRU cache, so a new mark
+  applies at once. For JSON source text, both the escaped and the unescaped form are checked. They are never
+  learned, from requests or from the repo scan, and are left out of the known-value alternation. A vault value
+  whose JSON-unescaped form is allowlisted (`a\"b` for `a"b`) counts as allowlisted too.
+- A value learned before it was allowlisted keeps its placeholder in the map, so a `<SECRET_N>` the model already
+  saw still restores. The CA key stays mask-only even if allowlisted.
+- The scan cache stores an allowlist fingerprint (`"allow"`, written only when there is an allowlist). A change
+  re-reads every file, so a value taken off the allowlist is found again.
+- Unmarking a user secret doesn't drop it from the vault: learned values stay. The plugin then shows it as
+  `known`, and *Not a Secret* stops masking it.
+- A corrupt rules file raises, and the request fails (fail closed). No rules file means the old behaviour.
+
+The plugin's `known` highlights include the values of this vault (`$MPG_CACHE/live/vaults/<tag>.json`).
+Tests: `live-gateway/test_live_rules.py` (10).
 
 ## Checklist
 

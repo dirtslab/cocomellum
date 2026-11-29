@@ -9,6 +9,8 @@ ties each request to its project through Copilot's session id. Values come from 
 session start (scan_repo) and from the detector run on every request on the fly. The gateway's own secret
 (the CA key) is mask-only: in memory, never numbered, replaced by MASK_ONLY_TOKEN.
 Unlike the shadow gateway there is no line contract on the wire, so multi-line values are fine here.
+Each project vault also applies the user's rules from the IDE plugin (gateway/rules.py): marked values are
+masked everywhere, "not a secret" values are neither learned nor matched (old placeholders still restore).
 Thread-safe: Copilot sends parallel requests and repo scans run in threads.
 """
 
@@ -28,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "starter"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(1, str(Path(__file__).resolve().parent.parent / "gateway"))  # shared ACP/sandbox/shadow modules
 import detectors  # noqa: E402
+from rules import Rules, sha  # noqa: E402  (the user's marks from the IDE plugin; no rules file = no-op)
 from shadow import MAX_BYTES, SKIP_DIRS  # noqa: E402
 
 PLACEHOLDER = re.compile(r"<SECRET_(\d+)>")
@@ -128,7 +131,7 @@ MASK_ONLY_TOKEN = "<GATEWAY_SECRET>"
 
 
 class Vault:
-    def __init__(self, path: Path | None = None, detector: str | None = None):
+    def __init__(self, path: Path | None = None, detector: str | None = None, rules: Rules | None = None):
         detector = detector or os.environ.get("MPG_DETECTOR") or "regex"
         if detector == "mellum":
             # Mellum2 comes later as an intermediary in the masking step, not as a per-request detector.
@@ -150,7 +153,13 @@ class Vault:
         self._known_gen = -1
         self._mask_only_forms: set[str] = set()
         self._spans_cache: OrderedDict[str, list] = OrderedDict()
+        # The project's user rules (gateway/rules.py), None for the no-project vault. Re-read when the file
+        # changes (one stat per mask/learn call), so a mark made in the IDE applies to the next request.
+        self.rules = rules
+        self._rules_gen = 0
+        self._allow: frozenset[str] = frozenset()  # sha256 of the values the user marked as not a secret
         self._load()
+        self._sync_rules()
 
     # --- the mapping ---------------------------------------------------------------------------------
 
@@ -226,6 +235,50 @@ class Vault:
             data = json.dumps(self._map, indent=1, ensure_ascii=True).encode("ascii")
             _write_private(self.path, data)
 
+    # --- user rules ----------------------------------------------------------------------------------
+
+    def _sync_rules(self) -> None:
+        """Pick up a change of the rules file: the user's secrets become vault values (masked everywhere,
+        restorable like any other), and the allowlist is reloaded. An allowlisted value is never learned and
+        is left out of known-value matching; if it is already in the vault its placeholder stays in the map,
+        so a <SECRET_N> the model already saw still restores. A corrupt rules file raises (fail closed)."""
+        rules = self.rules
+        if rules is None:
+            return
+        rules.refresh()
+        gen = rules.generation
+        if gen == self._rules_gen:
+            return
+        secrets, allow = rules.snapshot()  # at least as new as gen
+        with self._lock:
+            if gen == self._rules_gen:
+                return
+            self._allow = frozenset(allow)
+            self.generation += 1  # rebuild the known-value alternation without the allowlisted values
+            self.add_values(secrets)
+            self._rules_gen = gen
+
+    def _allowlisted(self, value: str) -> bool:
+        """The user marked value as not a secret, as it is or in its JSON-escaped form: the vault also holds
+        escaped forms (`a\\"b`, `caf\\u00e9`) found in JSON text, and they are the same value to the user."""
+        allow = self._allow
+        if not allow:
+            return False
+        if sha(value) in allow:
+            return True
+        if "\\" in value:
+            try:
+                raw = json.loads(f'"{value}"')
+            except ValueError:
+                return False
+            return raw != value and sha(raw) in allow
+        return False
+
+    def _allow_fingerprint(self) -> str:
+        """Identifies the allowlist for the scan cache ("" without one, like caches written before rules)."""
+        allow = self._allow
+        return hashlib.sha256("\n".join(sorted(allow)).encode()).hexdigest()[:16] if allow else ""
+
     # --- masking -------------------------------------------------------------------------------------
 
     def _detector_spans(self, text: str) -> list:
@@ -259,11 +312,14 @@ class Vault:
                 self._mask_only_forms = set()
                 for value in self._mask_only_vals:
                     self._mask_only_forms.update([value, *_escaped_forms(value)])
+                allowed = {v for v in self._rev if self._allowlisted(v)} if self._allow else set()
                 for esc in (False, True):
                     forms: dict[str, str] = {}
                     for value in [*self._rev, *self._mask_only_vals]:
                         if len(value) < MIN_KNOWN_LEN:
                             continue
+                        if value in allowed and value not in self._mask_only_vals:
+                            continue  # the user marked it as not a secret: stop matching, keep restoring
                         if esc:
                             for f in sorted(_escaped_forms(value)):
                                 forms.setdefault(f, value)
@@ -289,6 +345,10 @@ class Vault:
                     v = json.loads(f'"{v}"')
                 except ValueError:
                     pass  # span cuts an escape sequence: keep the source text as the value
+            # User allowlist, after the detector cache so a new mark applies at once. JSON source is checked
+            # in both its escaped (as on the wire) and unescaped (as in the editor) form.
+            if self._allow and (self._allowlisted(v) or self._allowlisted(text[s:e])):
+                continue
             if v.strip():
                 # A finding inside a gateway secret (a PEM body line of the CA key) is part of it: mask-only.
                 if not any(v in mo for mo in self._mask_only_vals):
@@ -315,6 +375,7 @@ class Vault:
         """Run the detector over every maskable string and add what it finds, masking nothing yet. The
         first pass of masking a whole request: a value the detector only recognises in a later string
         (KEY=value tool output) is then masked in the earlier ones (the user prompt) of the same request."""
+        self._sync_rules()
         new = False
         for text, esc, detect in self._maskable(obj, system=_system_parts(obj)):
             if detect:
@@ -324,6 +385,7 @@ class Vault:
         return int(new)
 
     def learn_text(self, text: str) -> int:
+        self._sync_rules()
         new = self._learn(text)[1]
         if new:
             self.save()
@@ -340,6 +402,7 @@ class Vault:
         """
         if not text:
             return text, []
+        self._sync_rules()
         # detect=False (Copilot's system prompt): only known values and literal placeholders.
         values, new = self._learn(text, json_escape) if detect else ({}, False)
         # Known values only after the detector's were added: a value found once is masked everywhere.
@@ -457,10 +520,12 @@ class Vault:
         if not real.is_dir():
             raise FileNotFoundError(f"workspace {root} does not exist")
         cache_path = self._scan_cache_path(real)
+        self._sync_rules()  # user secrets join the vault; the allowlist filters the findings below
+        allow_fp = self._allow_fingerprint()
         try:
             cache = json.loads(cache_path.read_text(encoding="utf-8"))
-            if cache.get("detector") != self.detector:
-                cache = {}
+            if cache.get("detector") != self.detector or cache.get("allow", "") != allow_fp:
+                cache = {}  # an allowlist change invalidates it: a value it held back must be found again
         except (OSError, ValueError):
             cache = {}
         old = cache.get("files", {}) if isinstance(cache.get("files"), dict) else {}
@@ -515,7 +580,7 @@ class Vault:
                     phs = []
                     for s, e in spans.get(rel, []):
                         v = text[s:e]
-                        if v.strip():
+                        if v.strip() and not self._allowlisted(v):
                             phs.append(self._add(v)[0])
                     st = stats_of[rel]
                     entries[rel] = {"m": st.st_mtime_ns, "s": st.st_size, "p": sorted(set(phs))}
@@ -542,8 +607,10 @@ class Vault:
         run_batch()
         if new_values:
             self.save()
-        _write_private(cache_path, json.dumps({"root": str(real), "detector": self.detector, "files": entries},
-                                              ensure_ascii=True).encode("ascii"))
+        meta = {"root": str(real), "detector": self.detector}
+        if allow_fp:
+            meta["allow"] = allow_fp
+        _write_private(cache_path, json.dumps({**meta, "files": entries}, ensure_ascii=True).encode("ascii"))
         values_found = len({ph for e in entries.values() for ph in e.get("p", [])})
         return {"root": str(real), "files": files, "scanned": scanned,
                 "cached": cached, "skipped": skipped, "values_found": values_found, "new_values": new_values,
@@ -579,8 +646,8 @@ class VaultSet:
         self.detector = self._open(self.dir / self.NO_PROJECT, detector).detector  # validates the detector early
         self._detector_name = detector
 
-    def _open(self, path: Path, detector: str | None) -> Vault:
-        v = Vault(path, detector)
+    def _open(self, path: Path, detector: str | None, rules: Rules | None = None) -> Vault:
+        v = Vault(path, detector, rules)
         if self._mask_only:
             v.add_values(self._mask_only, restore=False)
         if path.name == self.NO_PROJECT:
@@ -594,7 +661,9 @@ class VaultSet:
             if v is None:
                 p = Path(real)
                 tag = f"{p.name or 'root'}-{hashlib.sha256(real.encode()).hexdigest()[:10]}"
-                v = self._roots[real] = self._open(self.dir / f"{tag}.json", self._detector_name)
+                # That project's rules; the no-project vault has none.
+                v = self._roots[real] = self._open(self.dir / f"{tag}.json", self._detector_name,
+                                                   Rules.for_project(real))
             return v
 
     def bind_session(self, session_id: str, root) -> Vault:

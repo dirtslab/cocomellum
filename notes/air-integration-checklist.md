@@ -300,6 +300,8 @@ has `<SECRET_1>`, and the agent side of the log had 0 real secrets.
   step 6 ("re-sanitize only files whose hash changed").
 - **Edits made after the last turn ended** (none expected; Copilot only works during a turn) would wait for the
   next turn's sync. `session/close` sync is in step 7.
+- **User rules (IDE plugin, 2026-11-29).** `build()` and `sync()` apply the user's marks. See "User rules from
+  the IDE plugin" at the end.
 
 ## 6. Mellum within rate limits · ~1 h
 
@@ -322,3 +324,38 @@ has `<SECRET_1>`, and the agent side of the log had 0 real secrets.
       (`pk_live` key or a hash).
 - [ ] Script: ask for a refactor → real diff in Air → agent-side log full of placeholders.
 - [ ] README section with the `acp.json` snippet.
+
+## User rules from the IDE plugin · ✅ (offline tests; not yet checked in Air)
+
+Added 2026-11-29. The IntelliJ plugin ([`ide-plugin/`](../ide-plugin/README.md)) lets the user correct the
+masking from the editor. *Not a Secret* is allowed on any value, token formats included. *Mark as Secret* masks a
+selected value everywhere. The plugin writes these marks to
+`$MPG_CACHE/rules/<name>-<sha256(realpath)[:10]>.json` (same tag as the shadow map, dir 0700, file 0600) through
+`gateway/rules.py`. The plugin doesn't install or register the agent; `bin/install-air` stays the way to do that.
+The project folder opened in the IDE must be the folder Air passes as `cwd`, because the rules are keyed by its
+real path.
+
+How `gateway/shadow.py` uses the file:
+
+- `Workspace.__init__` takes `Rules.for_project(self.real)`. Reading it costs one `stat` per build or sync, and
+  the file is reloaded when its mtime, size or inode changes.
+- `build()`, pass 1: per file, the detector spans are cut per line (`rules.split_lines`), then `rules.apply`
+  drops allowlisted spans and adds every occurrence of every user secret.
+- `build()`, pass 2: every value masked anywhere (this build plus the existing mapping, minus allowlisted ones)
+  is masked at every occurrence in every file, like the live vault. The plugin shows these values as `known`.
+  This pass runs even without a rules file.
+- `sync()` ends with `_apply_rule_changes()` when the rules changed since the build or the last sync. A newly
+  marked value becomes a placeholder. A value taken off the allowlist is masked again (the detector reruns on
+  the copy, and mapping values are matched). A placeholder whose value is now allowlisted becomes the value
+  again, and the mapping keeps it, so a placeholder the agent already saw still restores. Files in a sync
+  conflict get the same treatment but keep their snapshot, so the conflict is still reported. The real repo is
+  never touched, and the rewrite isn't synced back as an agent edit.
+- A mark made in the IDE therefore reaches the agent at the end of the current turn, without restarting
+  `gateway-acp`.
+- A corrupt rules file raises, and the build or sync fails and is reported in Air (fail closed). No rules
+  file means no user rules.
+
+Tests: `gateway/test_shadow_rules.py` (9). The `starter/` image and the score are not affected.
+
+- [ ] Check in Air: mark a value in the IDE during a session; after the turn, the agent-side log shows
+      `<SECRET_N>` for it (and the plain value for an allowlisted one).

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Print what Copilot's model received through gateway-live (masked request bodies from the gateway's logs).
+# bin/model-view --help for options; -f follows live.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+exec "${COCOMELLUM_PYTHON:-python3}" "$ROOT/live-gateway/model_view.py" "$@"

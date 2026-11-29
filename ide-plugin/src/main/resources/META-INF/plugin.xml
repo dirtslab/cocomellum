@@ -1,0 +1,93 @@
+<idea-plugin>
+    <id>dev.cocomellum.secrets</id>
+    <name>Co-Co Mellum Secrets</name>
+    <vendor>Co-Co Mellum</vendor>
+    <description><![CDATA[
+    <p>Shows, in the editor, the values the Co-Co Mellum privacy gateway masks before code reaches the model,
+    and lets you correct it.</p>
+    <ul>
+      <li><b>Scan File for Secrets</b> (Tools | Co-Co Mellum, editor popup, <kbd>Ctrl+Alt+Shift+M</kbd>) and
+          <b>Scan for Secrets</b> on files and folders in the Project view: highlights every value the gateway masks.</li>
+      <li><b>Not a Secret</b> (right-click a highlight or a selection, or <kbd>Alt+Enter</kbd> on a highlight): the value is never
+          masked in this project, whatever the detector says, token formats included.</li>
+      <li><b>Mark as Secret</b> (select text, right-click): the value is masked at every occurrence in this project.</li>
+      <li>The marks go into a per-project rules file that <code>gateway-acp</code> and <code>gateway-live</code> read,
+          so the next request of the agent already follows them.</li>
+    </ul>
+    <p>Uses the gateway's own detector through <code>gateway/ide_bridge.py</code> of a Co-Co Mellum checkout
+    (Settings | Tools | Co-Co Mellum).</p>
+    ]]></description>
+    <depends>com.intellij.modules.platform</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <applicationConfigurable parentId="tools" instance="dev.cocomellum.plugin.settings.CocoConfigurable"
+                                 id="dev.cocomellum.settings" displayName="Co-Co Mellum"/>
+        <colorSettingsPage implementation="dev.cocomellum.plugin.highlight.SecretColorSettingsPage"/>
+        <additionalTextAttributes scheme="Default" file="colorSchemes/CocoMellumDefault.xml"/>
+        <additionalTextAttributes scheme="Darcula" file="colorSchemes/CocoMellumDarcula.xml"/>
+        <editorFactoryMouseListener implementation="dev.cocomellum.plugin.highlight.PopupOffsetRecorder"/>
+        <notificationGroup id="Co-Co Mellum" displayType="BALLOON"/>
+        <toolWindow id="Co-Co Mellum" anchor="right" secondary="false" icon="/icons/toolWindow.svg"
+                    factoryClass="dev.cocomellum.plugin.toolwindow.RulesToolWindowFactory"/>
+        <intentionAction>
+            <language/>
+            <className>dev.cocomellum.plugin.intentions.MarkNotSecretIntention</className>
+            <category>Co-Co Mellum</category>
+        </intentionAction>
+        <intentionAction>
+            <language/>
+            <className>dev.cocomellum.plugin.intentions.UnmarkSecretIntention</className>
+            <category>Co-Co Mellum</category>
+        </intentionAction>
+    </extensions>
+
+    <projectListeners>
+        <listener class="dev.cocomellum.plugin.highlight.SecretFileListener"
+                  topic="com.intellij.openapi.fileEditor.FileEditorManagerListener"/>
+    </projectListeners>
+
+    <actions>
+        <action id="CocoMellum.ScanFile" class="dev.cocomellum.plugin.actions.ScanFileAction"
+                text="Scan File for Secrets" icon="/icons/secret.svg"
+                description="Highlight every value the Co-Co Mellum gateway masks in this file">
+            <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt shift M"/>
+        </action>
+        <action id="CocoMellum.ScanSelectedFiles" class="dev.cocomellum.plugin.actions.ScanSelectedFilesAction"
+                text="Scan for Secrets" icon="/icons/secret.svg"
+                description="Highlight what the Co-Co Mellum gateway masks in the selected files and folders">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="last"/>
+        </action>
+        <action id="CocoMellum.ClearHighlights" class="dev.cocomellum.plugin.actions.ClearHighlightsAction"
+                text="Clear Secret Highlights" description="Remove every Co-Co Mellum highlight in this project (the rules stay)"/>
+        <action id="CocoMellum.MarkNotSecret" class="dev.cocomellum.plugin.actions.MarkNotSecretAction"
+                text="Co-Co Mellum: Not a Secret"
+                description="Never mask this value (the highlight under the cursor, or the selected text) in this project, in the IDE and in the gateways"/>
+        <action id="CocoMellum.UnmarkSecret" class="dev.cocomellum.plugin.actions.UnmarkSecretAction"
+                text="Co-Co Mellum: Unmark Secret"
+                description="Remove this value from the values you marked as secret"/>
+        <action id="CocoMellum.MarkSecret" class="dev.cocomellum.plugin.actions.MarkSecretAction"
+                text="Co-Co Mellum: Mark as Secret"
+                description="Mask the selected value everywhere in this project, in the IDE and in the Co-Co Mellum gateways"/>
+
+        <group id="CocoMellum.ToolsMenu" text="Co-Co Mellum" popup="true" icon="/icons/secret.svg">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <reference ref="CocoMellum.ScanFile"/>
+            <reference ref="CocoMellum.ClearHighlights"/>
+        </group>
+
+        <!-- Contextual actions first in the editor popup: they only show on a highlight (Not a Secret also on a selection). -->
+        <group id="CocoMellum.EditorPopupContext">
+            <add-to-group group-id="EditorPopupMenu" anchor="first"/>
+            <reference ref="CocoMellum.MarkNotSecret"/>
+            <reference ref="CocoMellum.UnmarkSecret"/>
+            <separator/>
+        </group>
+        <group id="CocoMellum.EditorPopup" text="Co-Co Mellum">
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+            <separator/>
+            <reference ref="CocoMellum.MarkSecret"/>
+            <reference ref="CocoMellum.ScanFile"/>
+            <reference ref="CocoMellum.ClearHighlights"/>
+        </group>
+    </actions>
+</idea-plugin>
