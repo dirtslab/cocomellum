@@ -250,6 +250,38 @@ notes/              design notes, findings and checklists (index below)
 results/            local score reports (git-ignored)
 ```
 
+## Limitations and known weaknesses
+
+The hidden-set evaluation highlights several areas where the current implementation could be improved:
+
+- **Detection recall:** The system achieved a recall of 0.672, indicating that a significant proportion of sensitive values remained undetected. The reliance on candidate extraction and predefined detection patterns creates a bottleneck: values that are not identified during preprocessing may never reach the semantic classification stage.
+
+- **Generalisation to unseen disguises:** Although the combination of deterministic rules and semantic classification handles a range of sensitive information, unfamiliar encodings, obfuscation techniques and unconventional representations remain challenging. Detection performance can therefore vary considerably depending on how information is presented.
+
+- **Precision-recall trade-off:** The system achieved a precision of 0.905, suggesting that its detection strategy is relatively conservative. While this helps avoid masking legitimate information, it can also contribute to missed detections. Improving recall without significantly increasing false positives remains a central challenge.
+
+- **Dependence on semantic inference:** Classification relies partly on an external inference service. Latency, API availability and rate limits can affect the processing pipeline and introduce additional operational constraints.
+
+- **Context-dependent decisions:** Determining whether infrastructure metadata, hostnames or other potentially sensitive values should be masked often requires contextual information. Repository documentation can help resolve ambiguity, but incomplete or outdated documentation limits the reliability of these decisions.
+
+- **Evaluation coverage:** The hidden-set results provide a useful indication of real-world robustness, but performance across different programming languages, repository structures and previously unseen secret formats still requires broader evaluation.
+
+## Future work
+
+The evaluation results suggest that future development should prioritise improving detection coverage while preserving the system's strong precision and integrity guarantees.
+
+- **Improving candidate extraction:** Expand deterministic detection beyond conventional patterns to cover alternative encodings, obfuscated values, multiline secrets and less common credential formats. Improving this initial stage is particularly important because candidates missed during preprocessing cannot be recovered by subsequent semantic classification.
+
+- **Context-aware detection:** Incorporate additional repository context into classification, including variable names, surrounding code, configuration files and documentation. This could help identify sensitive values that cannot be classified reliably in isolation.
+
+- **Adaptive classification:** Introduce confidence-based classification and escalation mechanisms that use semantic inference selectively. Ambiguous candidates could receive additional analysis, while clearly identifiable values could be handled deterministically. This could improve recall without unnecessarily increasing false positives or inference costs.
+
+- **Improving generalisation:** Develop a more diverse evaluation dataset containing previously unseen disguises, encoding schemes and adversarial examples. Use these cases to identify systematic detection gaps and guide improvements to the detector registry.
+
+- **Stronger integration and monitoring:** Extend support to additional coding agents and development environments, while introducing more detailed audit logs and explanations for masking decisions. This would make the system easier to debug, maintain and integrate into existing development workflows.
+
+- **Continuous evaluation:** Establish regression benchmarks that separately track recall, precision, integrity and latency. This would help ensure that improvements in detection coverage do not compromise the privacy guarantees already achieved.
+
 ## Further reading
 
 | Document | Contents |
